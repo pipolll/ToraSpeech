@@ -18,6 +18,7 @@ from services.osc_service import OSCService
 from services.paths import get_assets_dir, get_config_dir
 from services.tts_service import TTSService
 from services.voice_changer import VoiceChangerService, VoiceChangerSettings
+from services.vr_overlay_bridge import VROverlayBridgeServer
 from ui.asr_settings_dialog import ASRSettingsDialog
 from ui.audio_device_dialog import AudioDeviceDialog
 
@@ -46,6 +47,7 @@ class ChatToSpeechFrame(wx.Frame):
         self.typing_enabled = True
         self.is_typing = False
         self._asr_speaking = False
+        self._vr_typing = False
         self.text_limit = self._resolve_text_limit()
         self._speed_tenths = self._resolve_default_speed_tenths()
         self._closing = False
@@ -53,6 +55,21 @@ class ChatToSpeechFrame(wx.Frame):
         self._asr_starting = False
         self._last_level_ui_update = 0.0
         self._ptt_button_held = False
+        self._last_playback_status = "待機中"
+        self._last_queue_size = 0
+        self._last_asr_partial = ""
+        self._vr_state_lock = threading.Lock()
+        self._vr_state_cache: dict = {}
+
+        vr_cfg = config.get("vr_overlay", {}) if isinstance(config.get("vr_overlay"), dict) else {}
+        self.vr_bridge = VROverlayBridgeServer(
+            host=str(vr_cfg.get("host") or "127.0.0.1"),
+            port=int(vr_cfg.get("port", 18765)),
+            state_provider=self._get_vr_state_snapshot,
+            on_command=lambda cmd: wx.CallAfter(self._handle_vr_command, cmd),
+            on_client_count=lambda count: wx.CallAfter(self._on_vr_client_count_change, count),
+            on_log=lambda msg: wx.CallAfter(self.append_log, msg),
+        )
 
         self.typing_timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, self.on_typing_timer, self.typing_timer)
@@ -90,6 +107,8 @@ class ChatToSpeechFrame(wx.Frame):
 
         self._load_tts_model_async(warmup=True)
         self._refresh_asr_status_label()
+        self._refresh_vr_state_cache(broadcast=False)
+        self._apply_vr_overlay_startup_config()
         if self.voice_changer.settings.preload_on_startup:
             self._preload_asr_async()
 
@@ -173,6 +192,7 @@ class ChatToSpeechFrame(wx.Frame):
         fixed_box.Add(grid, proportion=1, flag=wx.EXPAND | wx.ALL, border=6)
         root.Add(fixed_box, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=8)
         self.refresh_fixed_phrase_buttons()
+        self._refresh_vr_state_cache(broadcast=True)
 
         # =====================================================
         # 3. 音声出力（オンオフ / 再生停止 / 話速 / モデル / デバイス）
@@ -312,7 +332,32 @@ class ChatToSpeechFrame(wx.Frame):
         self._sync_asr_ui_from_settings()
 
         # =====================================================
-        # 5. ステータス
+        # 5. VR オーバーレイ連携
+        # =====================================================
+        vr_box = wx.StaticBoxSizer(wx.StaticBox(panel, label="VR オーバーレイ"), wx.VERTICAL)
+        vr_parent = vr_box.GetStaticBox()
+        vr_row = wx.BoxSizer(wx.HORIZONTAL)
+
+        vr_cfg = self.config.get("vr_overlay", {}) if isinstance(self.config.get("vr_overlay"), dict) else {}
+        self.vr_overlay_toggle_btn = wx.ToggleButton(vr_parent, label="VRオーバーレイ: OFF", size=(154, -1))
+        self.vr_overlay_toggle_btn.SetToolTip("SteamVR オーバーレイとのローカル連携 (WebSocket) を有効／無効にします")
+        self.vr_overlay_toggle_btn.Bind(wx.EVT_TOGGLEBUTTON, self.on_vr_overlay_toggle)
+        vr_row.Add(self.vr_overlay_toggle_btn, flag=wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, border=10)
+
+        self.vr_auto_launch_checkbox = wx.CheckBox(vr_parent, label="オーバーレイ自動起動")
+        self.vr_auto_launch_checkbox.SetValue(bool(vr_cfg.get("auto_launch", True)))
+        self.vr_auto_launch_checkbox.SetToolTip("連携 ON 時に vr_overlay/ToraSpeechOverlay.exe を自動起動・終了します")
+        self.vr_auto_launch_checkbox.Bind(wx.EVT_CHECKBOX, self.on_vr_auto_launch_toggle)
+        vr_row.Add(self.vr_auto_launch_checkbox, flag=wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, border=14)
+
+        self.vr_overlay_status_label = wx.StaticText(vr_parent, label="状態: 停止中")
+        vr_row.Add(self.vr_overlay_status_label, flag=wx.ALIGN_CENTER_VERTICAL)
+
+        vr_box.Add(vr_row, flag=wx.EXPAND | wx.ALL, border=6)
+        root.Add(vr_box, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=8)
+
+        # =====================================================
+        # 6. ステータス
         # =====================================================
         self.status_row = wx.BoxSizer(wx.HORIZONTAL)
         self.tts_status_label = wx.StaticText(panel, label="音声出力: 読込中...")
@@ -550,9 +595,15 @@ class ChatToSpeechFrame(wx.Frame):
     # --- Basic actions ---
 
     def on_audio_output_toggle(self, _event: wx.Event) -> None:
-        enabled = bool(self.audio_output_toggle_btn.GetValue())
+        self.set_audio_output_enabled(bool(self.audio_output_toggle_btn.GetValue()))
+
+    def set_audio_output_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if self.audio_output_toggle_btn.GetValue() != enabled:
+            self.audio_output_toggle_btn.SetValue(enabled)
         self.audio_output_toggle_btn.SetLabel("音声出力: ON" if enabled else "音声出力: OFF")
         self.append_log("音声出力を ON にしました" if enabled else "音声出力を OFF にしました")
+        self._refresh_vr_state_cache(broadcast=True)
 
     def on_send(self, _event: wx.Event) -> None:
         self.send_text(clear_input=True)
@@ -696,12 +747,21 @@ class ChatToSpeechFrame(wx.Frame):
 
     def on_send_osc_toggle(self, _event: wx.Event) -> None:
         self._sync_typing_signal()
+        self._refresh_vr_state_cache(broadcast=True)
+
+    def set_send_osc_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if self.send_osc_checkbox.GetValue() != enabled:
+            self.send_osc_checkbox.SetValue(enabled)
+        self._sync_typing_signal()
+        self.append_log("OSC 送信を ON にしました" if enabled else "OSC 送信を OFF にしました")
+        self._refresh_vr_state_cache(broadcast=True)
 
     def _sync_typing_signal(self) -> None:
         if not self.typing_enabled:
             return
         text_has_content = len(self.text_input.GetValue()) > 0 if hasattr(self, "text_input") else False
-        should_send_typing = (text_has_content or self._asr_speaking) and self.send_osc_checkbox.GetValue()
+        should_send_typing = (text_has_content or self._asr_speaking or self._vr_typing) and self.send_osc_checkbox.GetValue()
 
         if should_send_typing != self.is_typing:
             self.is_typing = should_send_typing
@@ -737,6 +797,7 @@ class ChatToSpeechFrame(wx.Frame):
 
     def stop_typing_signal(self) -> None:
         self._asr_speaking = False
+        self._vr_typing = False
         if not self.is_typing:
             return
         self.is_typing = False
@@ -822,14 +883,23 @@ class ChatToSpeechFrame(wx.Frame):
         self.ptt_hold_btn.Refresh()
 
     def on_mic_toggle(self, _event: wx.Event) -> None:
-        want_on = self.mic_toggle_btn.GetValue()
+        self.set_voice_input_enabled(bool(self.mic_toggle_btn.GetValue()))
+
+    def set_voice_input_enabled(self, want_on: bool) -> None:
+        want_on = bool(want_on)
+        if self.mic_toggle_btn.GetValue() != want_on:
+            self.mic_toggle_btn.SetValue(want_on)
         if want_on:
-            if self._asr_starting:
+            if self._asr_starting or self.voice_changer.is_running:
+                self.mic_toggle_btn.SetValue(True)
+                self.mic_toggle_btn.SetLabel("音声入力: ON" if self.voice_changer.is_running else "音声入力 読込中...")
+                self._refresh_vr_state_cache(broadcast=True)
                 return
             self._asr_starting = True
             self.mic_toggle_btn.Enable(False)
             self.mic_toggle_btn.SetLabel("音声入力 読込中...")
             self._set_status_label(self.asr_status_label, "音声入力: 読込中...")
+            self._refresh_vr_state_cache(broadcast=True)
 
             def _start_worker() -> None:
                 try:
@@ -847,6 +917,7 @@ class ChatToSpeechFrame(wx.Frame):
             self._sync_ptt_ui_timer()
             self._refresh_asr_status_label()
             self.append_log("音声入力を停止しました")
+            self._refresh_vr_state_cache(broadcast=True)
 
     def _on_mic_start_done(self, error: str | None) -> None:
         if self._closing or not self:
@@ -859,12 +930,14 @@ class ChatToSpeechFrame(wx.Frame):
             self.mic_toggle_btn.SetLabel("音声入力: OFF")
             self._sync_ptt_ui_timer()
             self.append_log(f"マイク開始失敗: {error}")
+            self._refresh_vr_state_cache(broadcast=True)
             return
         self.mic_toggle_btn.SetValue(True)
         self.mic_toggle_btn.SetLabel("音声入力: ON")
         self._sync_ptt_ui_timer()
         dev = self.voice_changer.settings.input_device or "(既定のマイク)"
         self.append_log(f"音声入力を開始しました: {dev} [{self.voice_changer.settings.mode}]")
+        self._refresh_vr_state_cache(broadcast=True)
 
     def on_asr_mode_change(self, _event: wx.Event) -> None:
         modes = ["auto", "ptt", "draft"]
@@ -957,7 +1030,9 @@ class ChatToSpeechFrame(wx.Frame):
     def _set_asr_partial_text(self, text: str) -> None:
         if self._closing or not self or not hasattr(self, "asr_partial_ctrl"):
             return
+        self._last_asr_partial = text
         self.asr_partial_ctrl.SetValue(text)
+        self._refresh_vr_state_cache(broadcast=True)
 
     def _set_asr_state_label(self, state: str) -> None:
         if self._closing or not self or not hasattr(self, "asr_state_label"):
@@ -1005,12 +1080,16 @@ class ChatToSpeechFrame(wx.Frame):
     def set_playback_status(self, status_text: str) -> None:
         if self._closing or not self:
             return
+        self._last_playback_status = status_text
         self._set_status_label(self.playback_label, f"状態: {status_text}")
+        self._refresh_vr_state_cache(broadcast=True)
 
     def set_queue_size(self, size: int) -> None:
         if self._closing or not self:
             return
+        self._last_queue_size = int(size)
         self._set_status_label(self.queue_label, f"Queue: {size}")
+        self._refresh_vr_state_cache(broadcast=True)
 
     def append_log(self, message: str) -> None:
         if not message or self._closing:
@@ -1057,6 +1136,7 @@ class ChatToSpeechFrame(wx.Frame):
         self._closing = True
         if self.ptt_ui_timer.IsRunning():
             self.ptt_ui_timer.Stop()
+        self.vr_bridge.stop(terminate_overlay=True)
         self.voice_changer.close()
         self.stop_typing_signal()
         if self.typing_timer.IsRunning():
@@ -1064,6 +1144,158 @@ class ChatToSpeechFrame(wx.Frame):
         self.speech_queue.stop()
         self.tts_service.close()
         event.Skip()
+
+    # --- VR Overlay Bridge integration ---
+
+    def _get_vr_overlay_config(self) -> dict:
+        vr_cfg = self.config.setdefault("vr_overlay", {})
+        if not isinstance(vr_cfg, dict):
+            vr_cfg = {}
+            self.config["vr_overlay"] = vr_cfg
+        vr_cfg.setdefault("enabled", False)
+        vr_cfg.setdefault("auto_launch", True)
+        vr_cfg.setdefault("host", "127.0.0.1")
+        vr_cfg.setdefault("port", 18765)
+        vr_cfg.setdefault("exe_path", "vr_overlay/ToraSpeechOverlay.exe")
+        return vr_cfg
+
+    def _apply_vr_overlay_startup_config(self) -> None:
+        vr_cfg = self._get_vr_overlay_config()
+        self.vr_auto_launch_checkbox.SetValue(bool(vr_cfg.get("auto_launch", True)))
+        want_enabled = bool(vr_cfg.get("enabled", False))
+        self.vr_overlay_toggle_btn.SetValue(want_enabled)
+        if want_enabled:
+            self._enable_vr_overlay(save_config=False)
+        else:
+            self._update_vr_overlay_status_ui()
+
+    def on_vr_overlay_toggle(self, _event: wx.Event) -> None:
+        if self.vr_overlay_toggle_btn.GetValue():
+            self._enable_vr_overlay(save_config=True)
+        else:
+            self._disable_vr_overlay(save_config=True)
+
+    def on_vr_auto_launch_toggle(self, _event: wx.Event) -> None:
+        vr_cfg = self._get_vr_overlay_config()
+        vr_cfg["auto_launch"] = bool(self.vr_auto_launch_checkbox.GetValue())
+        self._save_config_to_disk()
+
+    def _enable_vr_overlay(self, *, save_config: bool) -> None:
+        vr_cfg = self._get_vr_overlay_config()
+        host = str(vr_cfg.get("host") or "127.0.0.1")
+        port = int(vr_cfg.get("port", 18765))
+        try:
+            bound_port = self.vr_bridge.start(host=host, port=port)
+        except Exception as exc:  # noqa: BLE001
+            self.vr_overlay_toggle_btn.SetValue(False)
+            self.vr_overlay_toggle_btn.SetLabel("VRオーバーレイ: OFF")
+            self.append_log(f"VR オーバーレイ連携の開始に失敗しました ({host}:{port}): {exc}")
+            self._update_vr_overlay_status_ui()
+            return
+
+        self.vr_overlay_toggle_btn.SetValue(True)
+        self.vr_overlay_toggle_btn.SetLabel("VRオーバーレイ: ON")
+        vr_cfg["enabled"] = True
+        if save_config:
+            self._save_config_to_disk()
+        self._refresh_vr_state_cache(broadcast=True)
+        self._update_vr_overlay_status_ui()
+        self.append_log(f"VR オーバーレイ連携を開始しました (ws://{host}:{bound_port})")
+
+        if bool(self.vr_auto_launch_checkbox.GetValue()):
+            self.vr_bridge.launch_overlay(str(vr_cfg.get("exe_path") or "vr_overlay/ToraSpeechOverlay.exe"))
+
+    def _disable_vr_overlay(self, *, save_config: bool) -> None:
+        vr_cfg = self._get_vr_overlay_config()
+        self.vr_bridge.stop(terminate_overlay=True)
+        self._vr_typing = False
+        self._sync_typing_signal()
+        self.vr_overlay_toggle_btn.SetValue(False)
+        self.vr_overlay_toggle_btn.SetLabel("VRオーバーレイ: OFF")
+        vr_cfg["enabled"] = False
+        if save_config:
+            self._save_config_to_disk()
+        self._update_vr_overlay_status_ui()
+        self.append_log("VR オーバーレイ連携を停止しました")
+
+    def _on_vr_client_count_change(self, count: int) -> None:
+        if self._closing or not self:
+            return
+        if count <= 0 and self._vr_typing:
+            self._vr_typing = False
+            self._sync_typing_signal()
+        self._update_vr_overlay_status_ui()
+        if count > 0:
+            self.append_log(f"VR オーバーレイが接続しました ({count})")
+
+    def _update_vr_overlay_status_ui(self) -> None:
+        if self._closing or not self or not hasattr(self, "vr_overlay_status_label"):
+            return
+        if not self.vr_bridge.is_running:
+            text = "状態: 停止中"
+        elif self.vr_bridge.client_count > 0:
+            text = f"状態: 接続済み ({self.vr_bridge.client_count})"
+        else:
+            text = f"状態: 待機中 (:{self.vr_bridge.bound_port})"
+        self._set_status_label(self.vr_overlay_status_label, text)
+
+    def _get_vr_state_snapshot(self) -> dict:
+        with self._vr_state_lock:
+            return dict(self._vr_state_cache)
+
+    def _refresh_vr_state_cache(self, *, broadcast: bool) -> None:
+        if self._closing:
+            return
+        snapshot = {
+            "type": "state",
+            "speak_audio": bool(self.audio_output_toggle_btn.GetValue()) if hasattr(self, "audio_output_toggle_btn") else True,
+            "voice_input": bool(self.voice_changer.is_running),
+            "voice_input_loading": bool(self._asr_starting),
+            "send_osc": bool(self.send_osc_checkbox.GetValue()) if hasattr(self, "send_osc_checkbox") else True,
+            "playback_status": self._last_playback_status,
+            "queue_size": self._last_queue_size,
+            "asr_partial": self._last_asr_partial,
+            "text_limit": self.text_limit if self.text_limit is not None else 144,
+            "presets": list(getattr(self, "fixed_phrase_values", [])),
+        }
+        with self._vr_state_lock:
+            self._vr_state_cache = snapshot
+        if broadcast and self.vr_bridge.is_running:
+            self.vr_bridge.broadcast(snapshot)
+
+    def _handle_vr_command(self, cmd: dict) -> None:
+        if self._closing or not self:
+            return
+        cmd_type = str(cmd.get("type") or "")
+        if cmd_type == "send_text":
+            text = str(cmd.get("text") or "").strip()
+            if text:
+                self.send_text(clear_input=False, text_override=text)
+                self.append_log(f"[VR送信] {text}")
+        elif cmd_type == "send_preset":
+            text = str(cmd.get("text") or "").strip()
+            if not text:
+                try:
+                    idx = int(cmd.get("index", -1))
+                except (TypeError, ValueError):
+                    idx = -1
+                if 0 <= idx < len(self.fixed_phrase_values):
+                    text = self.fixed_phrase_values[idx]
+            if text:
+                self.send_text(clear_input=False, text_override=text)
+                self.append_log(f"[VR定型文] {text}")
+        elif cmd_type == "stop":
+            self.speech_queue.cancel_all()
+            self.append_log("[VR] 再生停止 / キューをクリアしました")
+        elif cmd_type == "set_speak_audio":
+            self.set_audio_output_enabled(bool(cmd.get("enabled", True)))
+        elif cmd_type == "set_voice_input":
+            self.set_voice_input_enabled(bool(cmd.get("enabled", False)))
+        elif cmd_type == "set_send_osc":
+            self.set_send_osc_enabled(bool(cmd.get("enabled", True)))
+        elif cmd_type == "typing":
+            self._vr_typing = bool(cmd.get("active", False))
+            self._sync_typing_signal()
 
     def apply_runtime_config(self, new_config: dict) -> None:
         self.config = new_config
@@ -1104,6 +1336,7 @@ class ChatToSpeechFrame(wx.Frame):
         self.set_speech_speed_tenths(self._resolve_default_speed_tenths())
 
         self.refresh_fixed_phrase_buttons()
+        self._refresh_vr_state_cache(broadcast=True)
 
     def _resolve_text_limit(self) -> int | None:
         tts_cfg = self.config.get("tts", {})
@@ -1141,6 +1374,8 @@ class ChatToSpeechFrame(wx.Frame):
                 button.SetLabel("(未設定)")
                 button.SetToolTip("")
                 button.Enable(False)
+
+        self._refresh_vr_state_cache(broadcast=True)
 
     def get_configured_audio_device_names(self) -> list[str]:
         names = []

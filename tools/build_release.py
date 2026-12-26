@@ -30,6 +30,16 @@ def _copy_external_assets(target_dir: Path, *, include_models: bool) -> None:
         if src.is_file():
             shutil.copy2(src, target_dir / doc_name)
 
+    overlay_exe = ROOT / "vr_overlay" / "ToraSpeechOverlay.exe"
+    if overlay_exe.is_file():
+        overlay_dst = target_dir / "vr_overlay"
+        overlay_dst.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(overlay_exe, overlay_dst / "ToraSpeechOverlay.exe")
+        for extra_name in ("THIRD_PARTY_LICENSES.txt", "README.md"):
+            extra_src = ROOT / "vr_overlay" / extra_name
+            if extra_src.is_file():
+                shutil.copy2(extra_src, overlay_dst / extra_name)
+
     if include_models:
         models_src = ROOT / "models"
         models_dst = target_dir / "models"

@@ -21,6 +21,10 @@
 - **VRChat OSC 連携**
   - Chatbox 送信（`/chatbox/input`）・入力中通知（`/chatbox/typing`）
 - **定型文ボタン**（`config/preset_messages.csv` から最大 8 件）
+- **SteamVR オーバーレイ仮想キーボード（任意連携）**
+  - SteamVR 空間内にひらがな／カタカナ／ローマ字／英数記号／定型文の仮想キーボード（漢字変換なし）と、音声出力・音声入力・OSC 送信・再生停止の操作パネルを表示可能
+  - Grab（グリップ）移動＋スティック遠近調整、位置リセット、手首ミニ開閉スイッチ、コントローラーボタン開閉（Quest 左 X 2回押し等）、機種別ポインタ角度補正に対応
+  - ToraSpeech 側の「VRオーバーレイ: ON/OFF」トグルで連携を制御（既定 OFF・ローカル `127.0.0.1` 通信のみ・待機時負荷ほぼゼロ）
 
 ---
 
@@ -76,6 +80,12 @@ ToraSpeech の音声を VRChat のマイクへ届けるには、仮想オーデ�
    .\launch_toraspeech.bat
    ```
 
+### VR オーバーレイ機能を使う場合（任意・PCVR / SteamVR 向け）
+- **前提環境**：SteamVR 経由の PCVR 環境（Meta Quest 系の場合は Virtual Desktop / Steam Link / Quest Link 経由で SteamVR 版 VRChat を起動していること）
+- ビルド済みの実行ファイル（`vr_overlay/ToraSpeechOverlay.exe`・自己完結型）を同梱しているため、**利用するだけなら .NET 環境の導入やビルド作業は不要**です。
+- ToraSpeech 画面の **「VR オーバーレイ」** 欄にある **「VRオーバーレイ: OFF」** ボタンを **ON** にすると、自動でオーバーレイが起動して双方向連携します（詳細は [vr_overlay/README.md](vr_overlay/README.md) を参照）。
+- ソースコードを改造して再ビルドしたい場合のみ、[.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0) を導入のうえ [vr_overlay/README.md](vr_overlay/README.md) の手順でビルドしてください。
+
 ---
 
 ## カスタムボイスモデルの追加方法（exe 版 / ソース版 共通）
@@ -116,7 +126,8 @@ ToraSpeech の音声を VRChat のマイクへ届けるには、仮想オーデ�
 - `asr.*`: マイク入力デバイス・VAD しきい値・PTT キー・先読み設定（UI の「音声入力設定...」からも編集可能）
 - `audio.*`: 出力デバイス一覧・前後無音・正規化・出力ゲイン
 - `osc.*`: VRChat OSC 送信先・Chatbox アドレス設定
-- `config/preset_messages.csv`: 定型文ボタンの内容
+- `vr_overlay.*`: VR オーバーレイ連携の有効化・自動起動・ローカル WebSocket ポート・実行ファイルパス設定
+- `config/preset_messages.csv`: 定型文ボタンの内容（VR オーバーレイの定型文タブとも共有）
 
 ---
 
@@ -133,3 +144,4 @@ ToraSpeech の音声を VRChat のマイクへ届けるには、仮想オーデ�
 - 本ソフトウェアおよび同梱ボイスモデル **[chibi-tts-torano](https://huggingface.co/tlano/chibi-tts-torano)** は **Apache License 2.0** のもとで公開されています（詳細は [LICENSE](LICENSE) および [NOTICE](NOTICE) を参照）。
 - 音声合成・読み解析・音声認識エンジンには [simulacra-inc/chibi-tts](https://github.com/simulacra-inc/chibi-tts) / [chibi-yomi](https://github.com/simulacra-inc/chibi-yomi) / [chibi-asr](https://github.com/simulacra-inc/chibi-asr)（Apache-2.0）を利用しています。
 - 同梱話者 `torano`・`yamato`・`mio` はいずれも実在の人物の録音ではなく、`Irodori-TTS v4.1-Small`（MIT）でテキストキャプションから生成された合成音声を教師データとして学習されています。
+- VR オーバーレイ機能（`vr_overlay/`）では [OpenVR SDK](https://github.com/ValveSoftware/openvr)（BSD-3-Clause）、[OVRSharp](https://github.com/OVRTools/OVRSharp)（MIT）、[Vortice.Windows](https://github.com/amerkoleci/Vortice.Windows)（MIT）、[SharpGen.Runtime](https://github.com/SharpGenTools/SharpGenTools)（MIT）を利用しています（詳細は [NOTICE](NOTICE) および [vr_overlay/THIRD_PARTY_LICENSES.txt](vr_overlay/THIRD_PARTY_LICENSES.txt) を参照）。

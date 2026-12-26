@@ -31,6 +31,14 @@ build/hf_*/
 dev/
 *.log
 
+# VR overlay (.NET build artifacts & local settings/logs)
+vr_overlay/bin/
+vr_overlay/obj/
+vr_overlay/.nuget_packages/
+vr_overlay/NuGet.Config
+vr_overlay/**/overlay_settings.json
+vr_overlay/**/overlay_error.log
+
 # OS / Editor
 .DS_Store
 Thumbs.db

@@ -60,5 +60,12 @@
     "window_title": "ToraSpeech",
     "max_fixed_phrases": 8,
     "fixed_button_label_max_chars": 16
+  },
+  "vr_overlay": {
+    "enabled": false,
+    "auto_launch": true,
+    "host": "127.0.0.1",
+    "port": 18765,
+    "exe_path": "vr_overlay/ToraSpeechOverlay.exe"
   }
 }
