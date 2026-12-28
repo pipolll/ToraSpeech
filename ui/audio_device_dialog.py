@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
+from typing import Callable
 
 import wx
 
+from services.audio_backend import get_audio_backend
 from services.audio_player import AudioDeviceEntry, AudioPlayer
 
 ALL_HOSTAPIS_LABEL = "すべて"
@@ -19,7 +21,13 @@ class _DialogRow:
 
 
 class AudioDeviceDialog(wx.Dialog):
-    def __init__(self, parent: wx.Window | None, configured_device_names: list[str]) -> None:
+    def __init__(
+        self,
+        parent: wx.Window | None,
+        configured_device_names: list[str],
+        *,
+        refresh_audio_backend: Callable[[], object] | None = None,
+    ) -> None:
         super().__init__(
             parent=parent,
             title="音声出力デバイス設定",
@@ -31,6 +39,7 @@ class AudioDeviceDialog(wx.Dialog):
         self._selected_specs: list[str] = []
         self._visible_rows: list[_DialogRow] = []
         self._test_in_flight = False
+        self._refresh_audio_backend = refresh_audio_backend or get_audio_backend().refresh_devices
 
         self._build_ui()
         self._reload_devices(initial_configured=configured_device_names)
@@ -86,12 +95,15 @@ class AudioDeviceDialog(wx.Dialog):
 
         self.SetSizer(root)
 
-    def _reload_devices(self, initial_configured: list[str] | None = None) -> None:
+    def _reload_devices(self, initial_configured: list[str] | None = None) -> bool:
         source_names = initial_configured if initial_configured is not None else list(self._selected_specs)
+        reload_ok = True
 
         try:
+            self._refresh_audio_backend()
             self._all_devices = AudioPlayer.list_output_devices()
         except Exception as exc:  # noqa: BLE001
+            reload_ok = False
             self._all_devices = []
             self.feedback_label.SetLabel(f"デバイス一覧の取得に失敗しました: {exc}")
 
@@ -128,6 +140,7 @@ class AudioDeviceDialog(wx.Dialog):
         self._populate_hostapi_choices(prefer_default=(initial_configured is not None))
         self._refresh_checklist()
         self._update_summary()
+        return reload_ok
 
     def _populate_hostapi_choices(self, *, prefer_default: bool) -> None:
         current_selection = self.hostapi_choice.GetStringSelection()
@@ -211,8 +224,8 @@ class AudioDeviceDialog(wx.Dialog):
         self._refresh_checklist()
 
     def _on_refresh(self, _event: wx.Event) -> None:
-        self.feedback_label.SetLabel("デバイス一覧を更新しました。")
-        self._reload_devices(initial_configured=None)
+        if self._reload_devices(initial_configured=None):
+            self.feedback_label.SetLabel("デバイス一覧を再検出して更新しました。")
 
     def _on_check_toggle(self, event: wx.CommandEvent) -> None:
         idx = event.GetInt()

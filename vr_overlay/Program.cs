@@ -43,6 +43,7 @@ internal static class Program
 
         try
         {
+            DisableProcessPowerThrottling();
             ApplicationConfiguration.Initialize();
             Application.Run(new PreviewForm(wsUrl));
             return 0;
@@ -51,6 +52,65 @@ internal static class Program
         {
             ReportFatalException(ex);
             return 1;
+        }
+    }
+
+    private const int ProcessPowerThrottlingClass = 4;
+    private const uint ProcessPowerThrottlingCurrentVersion = 1;
+    private const uint ProcessPowerThrottlingExecutionSpeed = 0x1;
+    private const uint ProcessPowerThrottlingIgnoreTimerResolution = 0x4;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessPowerThrottlingState
+    {
+        public uint Version;
+        public uint ControlMask;
+        public uint StateMask;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetProcessInformation(
+        IntPtr hProcess,
+        int processInformationClass,
+        ref ProcessPowerThrottlingState processInformation,
+        uint processInformationSize);
+
+    private static void DisableProcessPowerThrottling()
+    {
+        try
+        {
+            IntPtr hProcess = GetCurrentProcess();
+            var state = new ProcessPowerThrottlingState
+            {
+                Version = ProcessPowerThrottlingCurrentVersion,
+                ControlMask = ProcessPowerThrottlingExecutionSpeed | ProcessPowerThrottlingIgnoreTimerResolution,
+                StateMask = 0,
+            };
+            bool ok = SetProcessInformation(
+                hProcess,
+                ProcessPowerThrottlingClass,
+                ref state,
+                (uint)Marshal.SizeOf<ProcessPowerThrottlingState>());
+
+            if (!ok)
+            {
+                // Fallback for Windows 10 builds that predate IGNORE_TIMER_RESOLUTION
+                state.ControlMask = ProcessPowerThrottlingExecutionSpeed;
+                state.StateMask = 0;
+                SetProcessInformation(
+                    hProcess,
+                    ProcessPowerThrottlingClass,
+                    ref state,
+                    (uint)Marshal.SizeOf<ProcessPowerThrottlingState>());
+            }
+        }
+        catch
+        {
+            // Best-effort opt-out; ignore if unsupported on host OS
         }
     }
 
@@ -196,6 +256,9 @@ internal static class Program
             model.UpdatePointer(PointerSource.RightLaser, true, aKey.Bounds.X + 45f, aKey.Bounds.Y + 35f, false);
             bool rendered = renderer.RenderIfDirty(model);
             bool secondRenderSkipped = !renderer.RenderIfDirty(model);
+            // Moving laser within the same key must NOT dirty the 1280x780 panel bitmap (dot is a separate 3D overlay)
+            model.UpdatePointer(PointerSource.RightLaser, true, aKey.Bounds.X + 52f, aKey.Bounds.Y + 40f, false);
+            bool sameKeyMoveSkipped = !model.IsDirty && !renderer.RenderIfDirty(model);
 
             if (!string.IsNullOrWhiteSpace(previewDir))
             {
@@ -207,6 +270,26 @@ internal static class Program
             bool partialSendOk = model.LastSentText == "がっぱ" && model.LastSendWasPartial && model.Input.DisplayText == "がっぱ";
             ClickButton(model, "act_clear");
             bool clearOk = model.Input.DisplayText == string.Empty;
+
+            // 3b. Test unified 50-on hiragana/katakana toggle + Alnum Shift left of 'z'
+            ClickButton(model, "mode_gojuon_kana");
+            ClickButton(model, "k_kata_0_0"); // ア
+            bool gojuonKataToggleOk = model.GojuonKatakanaMode && model.Input.DisplayText == "ア";
+            ClickButton(model, "mode_gojuon_kana");
+            ClickButton(model, "act_clear");
+
+            ClickButton(model, "tab_alnum");
+            var shiftBtn = model.Buttons.FirstOrDefault(b => b.Id == "mode_alnum_shift");
+            var zBtn = model.Buttons.FirstOrDefault(b => b.Id == "alnum_3_0");
+            bool shiftLeftOfZ = shiftBtn != null &&
+                                zBtn != null &&
+                                MathF.Abs(shiftBtn.Bounds.Y - zBtn.Bounds.Y) < 1f &&
+                                shiftBtn.Bounds.Right < zBtn.Bounds.Left;
+            ClickButton(model, "mode_alnum_shift");
+            ClickButton(model, "alnum_3_0"); // Z
+            bool alnumShiftWorks = shiftLeftOfZ && model.AlnumShiftEnabled && model.Input.DisplayText == "Z";
+            ClickButton(model, "mode_alnum_shift");
+            ClickButton(model, "act_clear");
 
             // 4. Test Romaji tab (no 'ん 確定' button, raw pending display)
             ClickButton(model, "tab_romaji");
@@ -321,6 +404,15 @@ internal static class Program
                                  missOutside &&
                                  hitLeftBottom && lbu < 0.3f && lbv < 0.3f;
 
+            var dotMat = OpenVrOverlayHost.BuildPointerDotTransform(
+                panelMat,
+                new System.Numerics.Vector3(0.1f, 1.35f, -1.10f),
+                0.002f);
+            bool dotTransformOk = MathF.Abs(dotMat.m3 - 0.1f) < 1e-5f &&
+                                  MathF.Abs(dotMat.m7 - 1.35f) < 1e-5f &&
+                                  MathF.Abs(dotMat.m11 - (-1.098f)) < 1e-5f &&
+                                  MathF.Abs(dotMat.m10 - 1f) < 1e-5f;
+
             bool d3d11Ok = false;
             string? d3d11Error = null;
             try
@@ -332,9 +424,13 @@ internal static class Program
                 using var beamRenderer = new LaserBeamRenderer(System.Drawing.Color.FromArgb(56, 189, 248));
                 using var d3dBeam = new D3D11TextureBridge(LaserBeamRenderer.Width, LaserBeamRenderer.Height);
                 d3dBeam.UploadBitmap(beamRenderer.Canvas);
+                using var dotRenderer = new PointerDotRenderer(System.Drawing.Color.FromArgb(56, 189, 248));
+                using var d3dDot = new D3D11TextureBridge(PointerDotRenderer.Size, PointerDotRenderer.Size);
+                d3dDot.UploadBitmap(dotRenderer.Canvas);
                 d3d11Ok = d3dMain.TexturePointer != IntPtr.Zero &&
                           d3dWrist.TexturePointer != IntPtr.Zero &&
-                          d3dBeam.TexturePointer != IntPtr.Zero;
+                          d3dBeam.TexturePointer != IntPtr.Zero &&
+                          d3dDot.TexturePointer != IntPtr.Zero;
             }
             catch (Exception ex)
             {
@@ -371,6 +467,8 @@ internal static class Program
                       gojuonResult == "がっぱ" &&
                       partialSendOk &&
                       clearOk &&
+                      gojuonKataToggleOk &&
+                      alnumShiftWorks &&
                       noDedicatedNCommit &&
                       romajiKonnichiwa == "こんにちは" &&
                       sendClearedOk &&
@@ -380,8 +478,10 @@ internal static class Program
                       pitchMathOk &&
                       beamMathOk &&
                       quadRaycastOk &&
+                      dotTransformOk &&
                       rendered &&
                       secondRenderSkipped &&
+                      sameKeyMoveSkipped &&
                       d3d11Ok &&
                       openVrDllLoaded &&
                       vrEventSize > 0 &&
@@ -392,13 +492,16 @@ internal static class Program
             report["system_checks_ok"] = systemChecksOk;
             report["no_dedicated_n_commit"] = noDedicatedNCommit;
             report["gojuon_result"] = gojuonResult;
+            report["gojuon_kata_toggle_ok"] = gojuonKataToggleOk;
+            report["alnum_shift_left_of_z_ok"] = alnumShiftWorks;
             report["romaji"] = new { romajiKonnichiwa, sendClearedOk, romajiWithPending };
             report["wrist_mirror_ok"] = wristMirrorOk;
             report["shortcut_checks_ok"] = shortcutChecksOk;
             report["pitch_math_ok"] = pitchMathOk;
             report["beam_math_ok"] = beamMathOk;
             report["quad_raycast_ok"] = quadRaycastOk;
-            report["dirty_render"] = new { rendered, secondRenderSkipped };
+            report["dot_transform_ok"] = dotTransformOk;
+            report["dirty_render"] = new { rendered, secondRenderSkipped, sameKeyMoveSkipped };
             report["d3d11"] = new { ok = d3d11Ok, error = d3d11Error };
             report["openvr"] = new { dllLoaded = openVrDllLoaded, steamVrConnected, note = openVrNote };
             report["struct_sizes"] = new { vrEventSize, controllerStateSize };

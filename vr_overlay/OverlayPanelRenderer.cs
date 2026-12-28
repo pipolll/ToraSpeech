@@ -73,8 +73,9 @@ public sealed class OverlayPanelRenderer : IDisposable
     {
         using var g = Graphics.FromImage(Canvas);
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g.InterpolationMode = InterpolationMode.Low;
+        g.CompositingQuality = CompositingQuality.HighSpeed;
+        g.PixelOffsetMode = PixelOffsetMode.Default;
         g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
         g.Clear(Color.FromArgb(255, 13, 18, 28));
@@ -219,10 +220,22 @@ public sealed class OverlayPanelRenderer : IDisposable
             }
             else if (button.Kind == ButtonVisualKind.Preset)
             {
-                var titleRect = new RectangleF(rect.X + 18f, rect.Y + 12f, rect.Width - 36f, 38f);
-                g.DrawString(button.Label, _presetFont, textBrush, titleRect);
-                if (!string.IsNullOrEmpty(button.SubLabel))
+                if (string.IsNullOrEmpty(button.SubLabel))
                 {
+                    using var presetSf = new StringFormat
+                    {
+                        Alignment = StringAlignment.Near,
+                        LineAlignment = StringAlignment.Center,
+                        Trimming = StringTrimming.EllipsisCharacter,
+                        FormatFlags = StringFormatFlags.NoWrap,
+                    };
+                    var titleRect = new RectangleF(rect.X + 20f, rect.Y + 6f, rect.Width - 40f, rect.Height - 12f);
+                    g.DrawString(button.Label, _presetFont, textBrush, titleRect, presetSf);
+                }
+                else
+                {
+                    var titleRect = new RectangleF(rect.X + 18f, rect.Y + 12f, rect.Width - 36f, 38f);
+                    g.DrawString(button.Label, _presetFont, textBrush, titleRect);
                     using var subBrush = new SolidBrush(Color.FromArgb(255, 148, 163, 184));
                     g.DrawString(button.SubLabel, _presetSubFont, subBrush, new PointF(rect.X + 18f, rect.Y + 54f));
                 }
@@ -288,31 +301,24 @@ public sealed class OverlayPanelRenderer : IDisposable
 
     private static void DrawLaserPointers(Graphics g, OverlayPanelModel model)
     {
-        foreach (var (source, state) in model.Pointers)
+        // LeftLaser / RightLaser are rendered as dedicated zero-lag 3D pointer dot overlays.
+        // Only DashboardLaser is drawn inside the 2D panel texture.
+        if (!model.Pointers.TryGetValue(PointerSource.DashboardLaser, out var state) || !state.Visible)
         {
-            if (!state.Visible || source == PointerSource.Mouse)
-            {
-                continue;
-            }
-
-            Color color = source switch
-            {
-                PointerSource.LeftLaser => Color.FromArgb(245, 56, 189, 248),
-                PointerSource.RightLaser => Color.FromArgb(245, 251, 146, 60),
-                _ => Color.FromArgb(245, 248, 250, 252),
-            };
-
-            float radius = state.IsDown ? 11f : 8f;
-            float ringRadius = state.IsDown ? 20f : 14f;
-
-            using var outerPen = new Pen(Color.White, 2f);
-            using var ringPen = new Pen(color, 2.5f);
-            using var fillBrush = new SolidBrush(color);
-
-            g.DrawEllipse(ringPen, state.Position.X - ringRadius, state.Position.Y - ringRadius, ringRadius * 2f, ringRadius * 2f);
-            g.FillEllipse(fillBrush, state.Position.X - radius, state.Position.Y - radius, radius * 2f, radius * 2f);
-            g.DrawEllipse(outerPen, state.Position.X - radius, state.Position.Y - radius, radius * 2f, radius * 2f);
+            return;
         }
+
+        Color color = Color.FromArgb(245, 248, 250, 252);
+        float radius = state.IsDown ? 11f : 8f;
+        float ringRadius = state.IsDown ? 20f : 14f;
+
+        using var outerPen = new Pen(Color.White, 2f);
+        using var ringPen = new Pen(color, 2.5f);
+        using var fillBrush = new SolidBrush(color);
+
+        g.DrawEllipse(ringPen, state.Position.X - ringRadius, state.Position.Y - ringRadius, ringRadius * 2f, ringRadius * 2f);
+        g.FillEllipse(fillBrush, state.Position.X - radius, state.Position.Y - radius, radius * 2f, radius * 2f);
+        g.DrawEllipse(outerPen, state.Position.X - radius, state.Position.Y - radius, radius * 2f, radius * 2f);
     }
 
     private static Color ResolveBaseColor(OverlayButton button) => button.Kind switch

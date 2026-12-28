@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from services.audio_backend import AudioBackendManager, get_audio_backend
 from services.audio_input import MicrophoneCapture, SegmenterEvent, UtteranceSegmenter, VADConfig
 from services.chibi_asr_engine import ASRResult, ChibiASREngine
 
@@ -55,14 +56,15 @@ def is_valid_transcript(
     *,
     min_chars: int = 1,
 ) -> bool:
+    # Trust chibi-asr's primary rescored text output: its auxiliary kana CTC head can emit
+    # a spurious single kana (e.g. "タ") on silence/noise even when `text` is rightly empty.
+    del kana
     candidate = (text or "").strip()
-    kana_clean = format_kana_for_tts(kana)
-    effective = candidate or kana_clean
-    if not effective:
+    if not candidate:
         return False
-    if _PUNCT_ONLY_RE.match(effective):
+    if _PUNCT_ONLY_RE.match(candidate):
         return False
-    content = re.sub(r"[\s、。,.!?？！・_…\-]", "", effective)
+    content = re.sub(r"[\s、。,.!?？！・_…\-]", "", candidate)
     if len(content) < max(1, int(min_chars)):
         return False
     # Filter ultra-short 1-char click/pop false positives
@@ -77,14 +79,14 @@ def select_speech_and_display_text(
     tts_text_source: str = "text",
 ) -> tuple[str, str]:
     display_text = result.text.strip()
+    if not display_text:
+        return "", ""
     kana_text = format_kana_for_tts(result.kana)
     source = (tts_text_source or "text").strip().lower()
     if source == "kana" and kana_text:
         speech_text = kana_text
     else:
-        speech_text = display_text or kana_text
-    if not display_text:
-        display_text = speech_text
+        speech_text = display_text
     return speech_text, display_text
 
 
@@ -259,10 +261,13 @@ class VoiceChangerService:
         on_state: Callable[[str], None] | None = None,
         on_ptt_active: Callable[[bool], None] | None = None,
         on_log: Callable[[str], None] | None = None,
+        on_capture_lost: Callable[[str], None] | None = None,
         hotkey_checker: Callable[[int], bool] | None = None,
+        audio_backend: AudioBackendManager | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self._settings = settings
+        self._audio_backend = audio_backend or get_audio_backend()
         self.asr_engine = asr_engine or ChibiASREngine(
             model_dir=settings.model_dir,
             device=settings.device,
@@ -275,6 +280,7 @@ class VoiceChangerService:
         self._on_state = on_state
         self._on_ptt_active = on_ptt_active
         self._on_log = on_log
+        self._on_capture_lost = on_capture_lost
         self._hotkey_checker = hotkey_checker or _is_vk_pressed_windows
 
         self._silero: _SileroVADAdapter | None = None
@@ -302,6 +308,10 @@ class VoiceChangerService:
         self._final_thread: threading.Thread | None = None
 
         self._ptt_thread: threading.Thread | None = None
+        self._refresh_hook_token: int | None = self._audio_backend.register_pause_resume(
+            self.pause_capture_for_refresh,
+            self.resume_capture_after_refresh,
+        )
 
     @property
     def settings(self) -> VoiceChangerSettings:
@@ -469,7 +479,68 @@ class VoiceChangerService:
             self._on_level(0.0, False)
         self._emit_state("停止")
 
+    def pause_capture_for_refresh(self) -> bool:
+        """Temporarily close the microphone stream before PortAudio re-initialization."""
+        with self._lock:
+            if not self._running or self._capture is None:
+                return False
+            capture = self._capture
+            self._capture = None
+            self._utterance_epoch += 1
+            self._segmenter.reset()
+
+        capture.stop()
+        with self._stream_cond:
+            self._latest_stream_item = None
+        self._emit_speech_activity(False)
+        self._emit_partial("")
+        if self._on_level is not None:
+            self._on_level(0.0, False)
+        return True
+
+    def resume_capture_after_refresh(self) -> str | None:
+        """Re-open the microphone stream after PortAudio re-initialization."""
+        with self._lock:
+            if not self._running or self._capture is not None:
+                return None
+            device = self._settings.input_device or None
+
+        capture = MicrophoneCapture(
+            device=device,
+            target_sample_rate=16000,
+            block_duration_sec=0.04,
+            on_chunk=self._on_audio_chunk,
+            on_error=lambda msg: self._emit_log(f"マイク入力エラー: {msg}"),
+        )
+        try:
+            capture.start()
+        except Exception as exc:  # noqa: BLE001
+            err_msg = str(exc)
+            self.stop()
+            self._emit_log(f"デバイス再検出後のマイク再接続に失敗しました: {err_msg}")
+            if self._on_capture_lost is not None:
+                self._on_capture_lost(err_msg)
+            return err_msg
+
+        with self._lock:
+            if not self._running:
+                should_stop_new = True
+            else:
+                self._capture = capture
+                should_stop_new = False
+
+        if should_stop_new:
+            capture.stop()
+            return None
+
+        self._emit_state("待機中")
+        return None
+
     def close(self) -> None:
+        with self._lock:
+            token = self._refresh_hook_token
+            self._refresh_hook_token = None
+        self._audio_backend.unregister_pause_resume(token)
         self.stop()
         self.asr_engine.close()
 

@@ -10,6 +10,8 @@ import numpy as np
 import sounddevice as sd
 import soundfile as sf
 
+from services.audio_backend import AudioBackendManager, get_audio_backend
+
 
 @dataclass(frozen=True)
 class AudioDeviceEntry:
@@ -38,10 +40,12 @@ class AudioPlayer:
         post_silence_sec: float = 0.1,
         normalize_audio: bool = True,
         output_gain: float = 1.0,
+        audio_backend: AudioBackendManager | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self._abort_lock = threading.Lock()
         self._closed = False
+        self._audio_backend = audio_backend or get_audio_backend()
 
         self._device_names: list[str] = [str(name) for name in device_names if name]
         self._pre_silence_sec = max(0.0, float(pre_silence_sec))
@@ -53,6 +57,8 @@ class AudioPlayer:
         self._active_abort_events: set[threading.Event] = set()
         self._executor: ThreadPoolExecutor | None = None
         self._executor_workers = 0
+        self._cache_hook_token: int | None = self._audio_backend.register_cache_clear(self.clear_device_cache)
+        self._abort_hook_token: int | None = self._audio_backend.register_abort_hook(self.abort)
 
     @property
     def device_names(self) -> list[str]:
@@ -179,35 +185,36 @@ class AudioPlayer:
         amplitude: float = 0.2,
     ) -> str | None:
         try:
-            info = sd.query_devices(device_spec, "output")
-            max_out = int(info.get("max_output_channels", 0))
-            if max_out < 1:
-                return "max_output_channels < 1"
-            sample_rate = int(round(float(info.get("default_samplerate", 44100.0) or 44100.0)))
-            if sample_rate <= 0:
-                sample_rate = 44100
+            with get_audio_backend().stream_guard():
+                info = sd.query_devices(device_spec, "output")
+                max_out = int(info.get("max_output_channels", 0))
+                if max_out < 1:
+                    return "max_output_channels < 1"
+                sample_rate = int(round(float(info.get("default_samplerate", 44100.0) or 44100.0)))
+                if sample_rate <= 0:
+                    sample_rate = 44100
 
-            n_samples = max(1, int(sample_rate * duration_sec))
-            t = np.linspace(0.0, duration_sec, n_samples, endpoint=False, dtype=np.float32)
-            tone = (amplitude * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
-            fade = min(n_samples // 4, max(1, int(sample_rate * 0.015)))
-            ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
-            tone[:fade] *= ramp
-            tone[-fade:] *= ramp[::-1]
+                n_samples = max(1, int(sample_rate * duration_sec))
+                t = np.linspace(0.0, duration_sec, n_samples, endpoint=False, dtype=np.float32)
+                tone = (amplitude * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
+                fade = min(n_samples // 4, max(1, int(sample_rate * 0.015)))
+                ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+                tone[:fade] *= ramp
+                tone[-fade:] *= ramp[::-1]
 
-            channels = 2 if max_out >= 2 else 1
-            if channels == 2:
-                out = np.repeat(tone.reshape(-1, 1), 2, axis=1)
-            else:
-                out = tone.reshape(-1, 1)
+                channels = 2 if max_out >= 2 else 1
+                if channels == 2:
+                    out = np.repeat(tone.reshape(-1, 1), 2, axis=1)
+                else:
+                    out = tone.reshape(-1, 1)
 
-            with sd.OutputStream(
-                samplerate=sample_rate,
-                device=device_spec,
-                channels=channels,
-                dtype="float32",
-            ) as stream:
-                stream.write(out)
+                with sd.OutputStream(
+                    samplerate=sample_rate,
+                    device=device_spec,
+                    channels=channels,
+                    dtype="float32",
+                ) as stream:
+                    stream.write(out)
             return None
         except Exception as exc:  # noqa: BLE001
             return str(exc)
@@ -224,6 +231,12 @@ class AudioPlayer:
             executor = self._executor
             self._executor = None
             self._executor_workers = 0
+            cache_token = self._cache_hook_token
+            abort_token = self._abort_hook_token
+            self._cache_hook_token = None
+            self._abort_hook_token = None
+        self._audio_backend.unregister_cache_clear(cache_token)
+        self._audio_backend.unregister_abort_hook(abort_token)
         self.abort()
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=True)
@@ -320,91 +333,94 @@ class AudioPlayer:
             self._active_abort_events.add(abort_event)
 
         try:
-            errors: list[str] = []
-            resolved_devices: list[tuple[str, int]] = []
-            for device_name in device_names:
-                try:
-                    max_out_channels = self._resolve_max_output_channels(device_name)
-                    resolved_devices.append((device_name, max_out_channels))
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(f"device='{device_name}' error={exc}")
-
-            if not resolved_devices or abort_event.is_set():
-                return errors
-
-            # Pre-convert channels once per unique output channel count so multi-device playback shares buffers.
-            converted_by_channels: dict[int, np.ndarray] = {}
-            playback_targets: list[tuple[str, np.ndarray, int]] = []
-            for device_name, max_out_channels in resolved_devices:
-                target_channels = self._resolve_target_channels(audio, max_out_channels)
-                converted = converted_by_channels.get(target_channels)
-                if converted is None:
-                    converted = self._convert_channels(audio, max_out_channels)
-                    converted_by_channels[target_channels] = converted
-                playback_targets.append((device_name, converted, target_channels))
-
-            chunk_frames = max(256, int(sample_rate * 0.04))
-            error_lock = threading.Lock()
-
-            def _play(device_name: str, audio_for_device: np.ndarray, channels: int) -> None:
+            with self._audio_backend.stream_guard():
                 if abort_event.is_set():
-                    return
-                stream: sd.OutputStream | None = None
-                aborted = False
-                try:
-                    stream = sd.OutputStream(
-                        samplerate=sample_rate,
-                        device=device_name,
-                        channels=channels,
-                        dtype="float32",
-                    )
-                    stream.start()
-                    pos = 0
-                    total_frames = int(audio_for_device.shape[0])
-                    while pos < total_frames:
+                    return []
+                errors: list[str] = []
+                resolved_devices: list[tuple[str, int]] = []
+                for device_name in device_names:
+                    try:
+                        max_out_channels = self._resolve_max_output_channels(device_name)
+                        resolved_devices.append((device_name, max_out_channels))
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(f"device='{device_name}' error={exc}")
+
+                if not resolved_devices or abort_event.is_set():
+                    return errors
+
+                # Pre-convert channels once per unique output channel count so multi-device playback shares buffers.
+                converted_by_channels: dict[int, np.ndarray] = {}
+                playback_targets: list[tuple[str, np.ndarray, int]] = []
+                for device_name, max_out_channels in resolved_devices:
+                    target_channels = self._resolve_target_channels(audio, max_out_channels)
+                    converted = converted_by_channels.get(target_channels)
+                    if converted is None:
+                        converted = self._convert_channels(audio, max_out_channels)
+                        converted_by_channels[target_channels] = converted
+                    playback_targets.append((device_name, converted, target_channels))
+
+                chunk_frames = max(256, int(sample_rate * 0.04))
+                error_lock = threading.Lock()
+
+                def _play(device_name: str, audio_for_device: np.ndarray, channels: int) -> None:
+                    if abort_event.is_set():
+                        return
+                    stream: sd.OutputStream | None = None
+                    aborted = False
+                    try:
+                        stream = sd.OutputStream(
+                            samplerate=sample_rate,
+                            device=device_name,
+                            channels=channels,
+                            dtype="float32",
+                        )
+                        stream.start()
+                        pos = 0
+                        total_frames = int(audio_for_device.shape[0])
+                        while pos < total_frames:
+                            if abort_event.is_set():
+                                aborted = True
+                                break
+                            end = min(pos + chunk_frames, total_frames)
+                            stream.write(audio_for_device[pos:end])
+                            pos = end
                         if abort_event.is_set():
                             aborted = True
-                            break
-                        end = min(pos + chunk_frames, total_frames)
-                        stream.write(audio_for_device[pos:end])
-                        pos = end
-                    if abort_event.is_set():
-                        aborted = True
-                except Exception as exc:  # noqa: BLE001
-                    if abort_event.is_set():
-                        aborted = True
-                        return
-                    self._invalidate_device_cache(device_name)
-                    with error_lock:
-                        errors.append(f"device='{device_name}' error={exc}")
-                finally:
-                    if stream is not None:
-                        try:
-                            if aborted:
-                                stream.abort()
-                            else:
-                                stream.stop()
-                        except Exception:  # noqa: BLE001
-                            pass
-                        try:
-                            stream.close()
-                        except Exception:  # noqa: BLE001
-                            pass
+                    except Exception as exc:  # noqa: BLE001
+                        if abort_event.is_set():
+                            aborted = True
+                            return
+                        self._invalidate_device_cache(device_name)
+                        with error_lock:
+                            errors.append(f"device='{device_name}' error={exc}")
+                    finally:
+                        if stream is not None:
+                            try:
+                                if aborted:
+                                    stream.abort()
+                                else:
+                                    stream.stop()
+                            except Exception:  # noqa: BLE001
+                                pass
+                            try:
+                                stream.close()
+                            except Exception:  # noqa: BLE001
+                                pass
 
-            if len(playback_targets) == 1:
-                device_name, audio_for_device, channels = playback_targets[0]
-                _play(device_name, audio_for_device, channels)
+                if len(playback_targets) == 1:
+                    device_name, audio_for_device, channels = playback_targets[0]
+                    _play(device_name, audio_for_device, channels)
+                    return errors
+
+                executor = self._get_executor(len(playback_targets))
+                futures = [
+                    executor.submit(_play, device_name, audio_for_device, channels)
+                    for device_name, audio_for_device, channels in playback_targets
+                ]
+                for future in futures:
+                    future.result()
+
                 return errors
-
-            executor = self._get_executor(len(playback_targets))
-            futures = [
-                executor.submit(_play, device_name, audio_for_device, channels)
-                for device_name, audio_for_device, channels in playback_targets
-            ]
-            for future in futures:
-                future.result()
-
-            return errors
         finally:
             with self._abort_lock:
                 self._active_abort_events.discard(abort_event)

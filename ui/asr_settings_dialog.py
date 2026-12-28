@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import wx
 
+from services.audio_backend import get_audio_backend
 from services.audio_input import AudioInputDeviceEntry, list_input_devices, resolve_input_device_index
 from services.voice_changer import DEFAULT_PTT_KEY, PTT_KEY_VK_MAP
 
@@ -20,7 +21,13 @@ class _InputDeviceChoice:
 
 
 class ASRSettingsDialog(wx.Dialog):
-    def __init__(self, parent: wx.Window | None, asr_config: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        parent: wx.Window | None,
+        asr_config: dict[str, Any],
+        *,
+        refresh_audio_backend: Callable[[], object] | None = None,
+    ) -> None:
         super().__init__(
             parent=parent,
             title="音声入力設定",
@@ -30,6 +37,7 @@ class ASRSettingsDialog(wx.Dialog):
         self._all_devices: list[AudioInputDeviceEntry] = []
         self._visible_choices: list[_InputDeviceChoice] = []
         self._selected_spec: str = str(self._asr_config.get("input_device", "") or "")
+        self._refresh_audio_backend = refresh_audio_backend or get_audio_backend().refresh_devices
 
         self._build_ui()
         self._reload_devices(initial_spec=self._selected_spec)
@@ -169,6 +177,7 @@ class ASRSettingsDialog(wx.Dialog):
     def _reload_devices(self, *, initial_spec: str | None = None) -> None:
         target_spec = initial_spec if initial_spec is not None else self._selected_spec
         try:
+            self._refresh_audio_backend()
             self._all_devices = list_input_devices()
         except Exception as exc:  # noqa: BLE001
             self._all_devices = []

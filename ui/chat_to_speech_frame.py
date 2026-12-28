@@ -12,6 +12,7 @@ from pathlib import Path
 import wx
 
 from queueing.speech_queue import SpeechJob, SpeechQueueWorker
+from services.audio_backend import AudioRefreshResult, get_audio_backend
 from services.chibi_asr_engine import ASRResult
 from services.model_manager import TTSModelEntry
 from services.osc_service import OSCService
@@ -53,6 +54,7 @@ class ChatToSpeechFrame(wx.Frame):
         self._closing = False
         self._tts_load_generation = 0
         self._asr_starting = False
+        self._audio_refreshing = False
         self._last_level_ui_update = 0.0
         self._ptt_button_held = False
         self._last_playback_status = "待機中"
@@ -87,6 +89,7 @@ class ChatToSpeechFrame(wx.Frame):
             on_state=lambda state: wx.CallAfter(self._set_asr_state_label, state),
             on_ptt_active=lambda active: wx.CallAfter(self._set_ptt_active_ui, active),
             on_log=lambda msg: wx.CallAfter(self.append_log, msg),
+            on_capture_lost=lambda msg: wx.CallAfter(self._on_asr_capture_lost, msg),
         )
 
         self.speech_queue = SpeechQueueWorker(
@@ -260,6 +263,12 @@ class ChatToSpeechFrame(wx.Frame):
         device_header_row = wx.BoxSizer(wx.HORIZONTAL)
         device_header_row.Add(wx.StaticText(out_parent, label="出力デバイス:"), flag=wx.ALIGN_CENTER_VERTICAL)
         device_header_row.AddStretchSpacer()
+        self.refresh_devices_button = wx.Button(out_parent, label="デバイス再検出")
+        self.refresh_devices_button.SetToolTip(
+            "VR 機器の接続や Windows の既定デバイス変更後に、音声出力・マイク入力のオーディオデバイスを再取得します（音声入力が ON の場合は自動で再接続します）"
+        )
+        self.refresh_devices_button.Bind(wx.EVT_BUTTON, self.on_refresh_audio_devices)
+        device_header_row.Add(self.refresh_devices_button, flag=wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, border=8)
         configure_devices_button = wx.Button(out_parent, label="デバイス設定...")
         configure_devices_button.Bind(wx.EVT_BUTTON, self.on_configure_audio_devices)
         device_header_row.Add(configure_devices_button, flag=wx.ALIGN_CENTER_VERTICAL)
@@ -691,6 +700,44 @@ class ChatToSpeechFrame(wx.Frame):
     def on_speed_reset(self, _event: wx.Event) -> None:
         self.set_speech_speed_tenths(10)
 
+    def on_refresh_audio_devices(self, _event: wx.Event) -> None:
+        if self._closing or self._audio_refreshing:
+            return
+        self._audio_refreshing = True
+        if hasattr(self, "refresh_devices_button") and self.refresh_devices_button:
+            self.refresh_devices_button.Enable(False)
+            self.refresh_devices_button.SetLabel("再検出中...")
+
+        def _worker() -> None:
+            result: AudioRefreshResult | None = None
+            error: str | None = None
+            try:
+                result = get_audio_backend().refresh_devices()
+            except Exception as exc:  # noqa: BLE001
+                error = str(exc)
+            if not self._closing:
+                wx.CallAfter(self._on_audio_devices_refreshed, result, error)
+
+        threading.Thread(target=_worker, name="audio-device-refresh", daemon=True).start()
+
+    def _on_audio_devices_refreshed(
+        self,
+        result: AudioRefreshResult | None,
+        error: str | None,
+    ) -> None:
+        if self._closing or not self:
+            return
+        self._audio_refreshing = False
+        if hasattr(self, "refresh_devices_button") and self.refresh_devices_button:
+            self.refresh_devices_button.Enable(True)
+            self.refresh_devices_button.SetLabel("デバイス再検出")
+        if error is not None or result is None:
+            self.append_log(f"オーディオデバイスの再検出に失敗しました: {error}")
+            return
+        self.append_log(
+            f"オーディオデバイスを再検出しました（出力 {result.output_device_count} 台 / 入力 {result.input_device_count} 台）"
+        )
+
     def on_configure_audio_devices(self, _event: wx.Event) -> None:
         dialog = AudioDeviceDialog(self, self.get_configured_audio_device_names())
         try:
@@ -939,6 +986,18 @@ class ChatToSpeechFrame(wx.Frame):
         self.append_log(f"音声入力を開始しました: {dev} [{self.voice_changer.settings.mode}]")
         self._refresh_vr_state_cache(broadcast=True)
 
+    def _on_asr_capture_lost(self, _error: str) -> None:
+        if self._closing or not self:
+            return
+        self._asr_starting = False
+        if hasattr(self, "mic_toggle_btn") and self.mic_toggle_btn:
+            self.mic_toggle_btn.Enable(True)
+            self.mic_toggle_btn.SetValue(False)
+            self.mic_toggle_btn.SetLabel("音声入力: OFF")
+        self._sync_ptt_ui_timer()
+        self._refresh_asr_status_label()
+        self._refresh_vr_state_cache(broadcast=True)
+
     def on_asr_mode_change(self, _event: wx.Event) -> None:
         modes = ["auto", "ptt", "draft"]
         idx = self.asr_mode_choice.GetSelection()
@@ -1161,26 +1220,24 @@ class ChatToSpeechFrame(wx.Frame):
 
     def _apply_vr_overlay_startup_config(self) -> None:
         vr_cfg = self._get_vr_overlay_config()
+        vr_cfg["enabled"] = False
         self.vr_auto_launch_checkbox.SetValue(bool(vr_cfg.get("auto_launch", True)))
-        want_enabled = bool(vr_cfg.get("enabled", False))
-        self.vr_overlay_toggle_btn.SetValue(want_enabled)
-        if want_enabled:
-            self._enable_vr_overlay(save_config=False)
-        else:
-            self._update_vr_overlay_status_ui()
+        self.vr_overlay_toggle_btn.SetValue(False)
+        self.vr_overlay_toggle_btn.SetLabel("VRオーバーレイ: OFF")
+        self._update_vr_overlay_status_ui()
 
     def on_vr_overlay_toggle(self, _event: wx.Event) -> None:
         if self.vr_overlay_toggle_btn.GetValue():
-            self._enable_vr_overlay(save_config=True)
+            self._enable_vr_overlay()
         else:
-            self._disable_vr_overlay(save_config=True)
+            self._disable_vr_overlay()
 
     def on_vr_auto_launch_toggle(self, _event: wx.Event) -> None:
         vr_cfg = self._get_vr_overlay_config()
         vr_cfg["auto_launch"] = bool(self.vr_auto_launch_checkbox.GetValue())
         self._save_config_to_disk()
 
-    def _enable_vr_overlay(self, *, save_config: bool) -> None:
+    def _enable_vr_overlay(self) -> None:
         vr_cfg = self._get_vr_overlay_config()
         host = str(vr_cfg.get("host") or "127.0.0.1")
         port = int(vr_cfg.get("port", 18765))
@@ -1195,9 +1252,6 @@ class ChatToSpeechFrame(wx.Frame):
 
         self.vr_overlay_toggle_btn.SetValue(True)
         self.vr_overlay_toggle_btn.SetLabel("VRオーバーレイ: ON")
-        vr_cfg["enabled"] = True
-        if save_config:
-            self._save_config_to_disk()
         self._refresh_vr_state_cache(broadcast=True)
         self._update_vr_overlay_status_ui()
         self.append_log(f"VR オーバーレイ連携を開始しました (ws://{host}:{bound_port})")
@@ -1205,16 +1259,12 @@ class ChatToSpeechFrame(wx.Frame):
         if bool(self.vr_auto_launch_checkbox.GetValue()):
             self.vr_bridge.launch_overlay(str(vr_cfg.get("exe_path") or "vr_overlay/ToraSpeechOverlay.exe"))
 
-    def _disable_vr_overlay(self, *, save_config: bool) -> None:
-        vr_cfg = self._get_vr_overlay_config()
+    def _disable_vr_overlay(self) -> None:
         self.vr_bridge.stop(terminate_overlay=True)
         self._vr_typing = False
         self._sync_typing_signal()
         self.vr_overlay_toggle_btn.SetValue(False)
         self.vr_overlay_toggle_btn.SetLabel("VRオーバーレイ: OFF")
-        vr_cfg["enabled"] = False
-        if save_config:
-            self._save_config_to_disk()
         self._update_vr_overlay_status_ui()
         self.append_log("VR オーバーレイ連携を停止しました")
 

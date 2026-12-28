@@ -157,12 +157,17 @@ class VoiceChangerTests(unittest.TestCase):
     def test_kana_formatting_filtering_and_source_selection(self) -> None:
         self.assertEqual(format_kana_for_tts("コンニチワ_ゲンキデス？"), "コンニチワ、ゲンキデス？")
         self.assertFalse(is_valid_transcript("。", "", 0.5))
+        self.assertFalse(is_valid_transcript("", "タ", 1.2))
         self.assertFalse(is_valid_transcript("あ", "ア", 0.15))
         self.assertTrue(is_valid_transcript("あ", "ア", 0.45))
 
         res = ASRResult(text="今日は晴れ", kana="キョーワ_ハレ", audio_sec=1.2)
         self.assertEqual(select_speech_and_display_text(res, tts_text_source="text"), ("今日は晴れ", "今日は晴れ"))
         self.assertEqual(select_speech_and_display_text(res, tts_text_source="kana"), ("キョーワ、ハレ", "今日は晴れ"))
+
+        empty_res = ASRResult(text="", kana="タ", audio_sec=1.2)
+        self.assertEqual(select_speech_and_display_text(empty_res, tts_text_source="text"), ("", ""))
+        self.assertEqual(select_speech_and_display_text(empty_res, tts_text_source="kana"), ("", ""))
 
     def test_voice_changer_auto_and_draft_dispatch_and_playback_gate(self) -> None:
         class FakeASREngine:

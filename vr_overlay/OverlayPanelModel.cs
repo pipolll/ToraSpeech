@@ -12,8 +12,7 @@ public enum PointerSource
 
 public enum KeyboardTab
 {
-    Hiragana,
-    Katakana,
+    Gojuon,
     Romaji,
     Alnum,
     Presets,
@@ -96,8 +95,9 @@ public sealed class OverlayPanelModel
     public JapaneseInputEngine Input { get; } = new();
     public IReadOnlyList<OverlayButton> Buttons => _buttons;
     public IReadOnlyDictionary<PointerSource, PointerState> Pointers => _pointers;
-    public KeyboardTab ActiveTab { get; private set; } = KeyboardTab.Hiragana;
+    public KeyboardTab ActiveTab { get; private set; } = KeyboardTab.Gojuon;
 
+    public bool GojuonKatakanaMode { get; private set; }
     public bool SpeakAudioEnabled { get; private set; } = true;
     public bool VoiceInputEnabled { get; private set; }
     public bool VoiceInputLoading { get; private set; }
@@ -110,7 +110,7 @@ public sealed class OverlayPanelModel
     public int StopCount { get; private set; }
 
     public bool SteamVrConnected { get; private set; }
-    public string SteamVrStatusText { get; private set; } = "SteamVR: 未接続（プレビュー）";
+    public string SteamVrStatusText { get; private set; } = "SteamVR: 未接続";
     public bool ToraSpeechConnected { get; private set; }
     public string PlaybackStatusText { get; private set; } = "待機中";
     public int QueueSize { get; private set; }
@@ -283,11 +283,20 @@ public sealed class OverlayPanelModel
         var state = _pointers[source];
         if (state.Visible || state.IsDown || state.HoveredButtonId != null || state.PressedButtonId != null)
         {
+            bool affectsPanelTexture =
+                source == PointerSource.DashboardLaser ||
+                state.HoveredButtonId != null ||
+                state.PressedButtonId != null ||
+                state.IsDown;
+
             state.Visible = false;
             state.IsDown = false;
             state.HoveredButtonId = null;
             state.PressedButtonId = null;
-            IsDirty = true;
+            if (affectsPanelTexture)
+            {
+                IsDirty = true;
+            }
         }
     }
 
@@ -312,9 +321,11 @@ public sealed class OverlayPanelModel
         float clampedY = Math.Clamp(y, 0f, PanelHeight);
         string? hitId = HitTest(clampedX, clampedY)?.Id;
 
-        bool movedEnough = !state.Visible ||
-                           MathF.Abs(state.Position.X - clampedX) >= 1.5f ||
-                           MathF.Abs(state.Position.Y - clampedY) >= 1.5f;
+        bool tracksDotInTexture = source == PointerSource.DashboardLaser;
+        bool movedEnough = tracksDotInTexture && (
+            !state.Visible ||
+            MathF.Abs(state.Position.X - clampedX) >= 1.5f ||
+            MathF.Abs(state.Position.Y - clampedY) >= 1.5f);
 
         if (movedEnough || state.HoveredButtonId != hitId || state.IsDown != isDown)
         {
@@ -479,11 +490,8 @@ public sealed class OverlayPanelModel
 
         switch (ActiveTab)
         {
-            case KeyboardTab.Hiragana:
-                BuildGojuonKeys(katakana: false);
-                break;
-            case KeyboardTab.Katakana:
-                BuildGojuonKeys(katakana: true);
+            case KeyboardTab.Gojuon:
+                BuildGojuonKeys(katakana: GojuonKatakanaMode);
                 break;
             case KeyboardTab.Romaji:
                 BuildRomajiKeys();
@@ -607,13 +615,12 @@ public sealed class OverlayPanelModel
     {
         const float y = 260f;
         const float h = 46f;
-        const float w = 186f;
-        const float gap = 12f;
+        const float w = 236f;
+        const float gap = 14f;
 
         (string id, string label, KeyboardTab tab)[] tabs =
         [
-            ("tab_hiragana", "かな50音", KeyboardTab.Hiragana),
-            ("tab_katakana", "カナ50音", KeyboardTab.Katakana),
+            ("tab_gojuon", "50音", KeyboardTab.Gojuon),
             ("tab_romaji", "ローマ字", KeyboardTab.Romaji),
             ("tab_alnum", "英数記号", KeyboardTab.Alnum),
             ("tab_presets", "定型文", KeyboardTab.Presets),
@@ -631,7 +638,18 @@ public sealed class OverlayPanelModel
             });
         }
 
-        if (ActiveTab == KeyboardTab.Romaji)
+        if (ActiveTab == KeyboardTab.Gojuon)
+        {
+            _buttons.Add(new OverlayButton
+            {
+                Id = "mode_gojuon_kana",
+                Bounds = new RectangleF(1038f, y, 216f, h),
+                Label = GojuonKatakanaMode ? "文字: カタカナ" : "文字: ひらがな",
+                Kind = ButtonVisualKind.KeyModifier,
+                IsActive = GojuonKatakanaMode,
+            });
+        }
+        else if (ActiveTab == KeyboardTab.Romaji)
         {
             _buttons.Add(new OverlayButton
             {
@@ -640,17 +658,6 @@ public sealed class OverlayPanelModel
                 Label = Input.RomajiKatakanaMode ? "変換: カタカナ" : "変換: ひらがな",
                 Kind = ButtonVisualKind.KeyModifier,
                 IsActive = Input.RomajiKatakanaMode,
-            });
-        }
-        else if (ActiveTab == KeyboardTab.Alnum)
-        {
-            _buttons.Add(new OverlayButton
-            {
-                Id = "mode_alnum_shift",
-                Bounds = new RectangleF(1038f, y, 216f, h),
-                Label = AlnumShiftEnabled ? "Shift: 大文字" : "Shift: 小文字",
-                Kind = ButtonVisualKind.KeyModifier,
-                IsActive = AlnumShiftEnabled,
             });
         }
     }
@@ -855,6 +862,17 @@ public sealed class OverlayPanelModel
             }
         }
 
+        // Left Shift key directly to the left of 'z' on row 3
+        float y3 = startY + 3f * (keyH + gapY);
+        _buttons.Add(new OverlayButton
+        {
+            Id = "mode_alnum_shift",
+            Bounds = new RectangleF(startX, y3, 116f, keyH),
+            Label = "Shift",
+            Kind = ButtonVisualKind.KeyModifier,
+            IsActive = AlnumShiftEnabled,
+        });
+
         // Row 4: symbols + space
         string[] symbols = ["!", "?", "_", "@", "~", "(", ")", "#"];
         float y4 = startY + 4f * (keyH + gapY);
@@ -903,7 +921,7 @@ public sealed class OverlayPanelModel
                 Id = $"preset_{i}",
                 Bounds = new RectangleF(startX + col * (btnW + gapX), startY + row * (btnH + gapY), btnW, btnH),
                 Label = TruncateLabel(phrase, 24),
-                SubLabel = hasPhrase ? "クリックで即送信" : null,
+                SubLabel = null,
                 Kind = ButtonVisualKind.Preset,
                 IsEnabled = hasPhrase,
                 Payload = hasPhrase ? phrase : null,
@@ -990,12 +1008,8 @@ public sealed class OverlayPanelModel
                 SubmitCurrentInput(clearAfter: false, sourceLabel);
                 break;
 
-            case "tab_hiragana":
-                SetActiveTab(KeyboardTab.Hiragana);
-                break;
-
-            case "tab_katakana":
-                SetActiveTab(KeyboardTab.Katakana);
+            case "tab_gojuon":
+                SetActiveTab(KeyboardTab.Gojuon);
                 break;
 
             case "tab_romaji":
@@ -1008,6 +1022,12 @@ public sealed class OverlayPanelModel
 
             case "tab_presets":
                 SetActiveTab(KeyboardTab.Presets);
+                break;
+
+            case "mode_gojuon_kana":
+                GojuonKatakanaMode = !GojuonKatakanaMode;
+                RebuildLayout();
+                SetLog($"50音キーボードを {(GojuonKatakanaMode ? "カタカナ" : "ひらがな")} に切替ました");
                 break;
 
             case "mode_romaji_kana":

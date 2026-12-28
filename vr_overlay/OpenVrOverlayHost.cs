@@ -13,6 +13,9 @@ public sealed class OpenVrOverlayHost : IDisposable
     private const string WristOverlayKey = "toraspeech.overlay.wrist";
     private const string LeftBeamOverlayKey = "toraspeech.overlay.beam.left";
     private const string RightBeamOverlayKey = "toraspeech.overlay.beam.right";
+    private const string LeftDotOverlayKey = "toraspeech.overlay.dot.left";
+    private const string RightDotOverlayKey = "toraspeech.overlay.dot.right";
+    private const float PointerDotSurfaceOffsetMeters = 0.002f;
 
     private const float TriggerPressThreshold = 0.70f;
     private const float TriggerReleaseThreshold = 0.40f;
@@ -24,6 +27,8 @@ public sealed class OpenVrOverlayHost : IDisposable
     private readonly WristButtonRenderer _wristRenderer = new();
     private readonly LaserBeamRenderer _leftBeamRenderer = new(Color.FromArgb(56, 189, 248));
     private readonly LaserBeamRenderer _rightBeamRenderer = new(Color.FromArgb(251, 146, 60));
+    private readonly PointerDotRenderer _leftDotRenderer = new(Color.FromArgb(56, 189, 248));
+    private readonly PointerDotRenderer _rightDotRenderer = new(Color.FromArgb(251, 146, 60));
     private readonly ControllerShortcutDetector _shortcutDetector = new();
     private readonly Stopwatch _clock = Stopwatch.StartNew();
 
@@ -31,6 +36,8 @@ public sealed class OpenVrOverlayHost : IDisposable
     private D3D11TextureBridge? _wristTextureBridge;
     private D3D11TextureBridge? _leftBeamTextureBridge;
     private D3D11TextureBridge? _rightBeamTextureBridge;
+    private D3D11TextureBridge? _leftDotTextureBridge;
+    private D3D11TextureBridge? _rightDotTextureBridge;
 
     private CVRSystem? _vrSystem;
     private CVROverlay? _vrOverlay;
@@ -41,6 +48,8 @@ public sealed class OpenVrOverlayHost : IDisposable
     private ulong _wristHandle = OpenVR.k_ulOverlayHandleInvalid;
     private ulong _leftBeamHandle = OpenVR.k_ulOverlayHandleInvalid;
     private ulong _rightBeamHandle = OpenVR.k_ulOverlayHandleInvalid;
+    private ulong _leftDotHandle = OpenVR.k_ulOverlayHandleInvalid;
+    private ulong _rightDotHandle = OpenVR.k_ulOverlayHandleInvalid;
 
     private readonly TrackedDevicePose_t[] _poses = new TrackedDevicePose_t[OpenVR.k_unMaxTrackedDeviceCount];
 
@@ -65,12 +74,39 @@ public sealed class OpenVrOverlayHost : IDisposable
     private float _dragDistance = 1.10f;
     private Vector3 _dragHitOffset = Vector3.Zero;
 
-    // Per-frame device-relative laser beam state
+    // Per-frame device-relative laser beam & 3D pointer dot state
     private BeamVisualState _leftBeamState;
     private BeamVisualState _rightBeamState;
     private bool _leftBeamShown;
     private bool _rightBeamShown;
+    private uint _leftBeamLastDevice = OpenVR.k_unTrackedDeviceIndexInvalid;
+    private uint _rightBeamLastDevice = OpenVR.k_unTrackedDeviceIndexInvalid;
+    private float _leftBeamLastLen;
+    private float _rightBeamLastLen;
+    private float _leftBeamLastPitch = float.NaN;
+    private float _rightBeamLastPitch = float.NaN;
     private bool _beamsTextureUploaded;
+
+    private DotVisualState _leftDotState;
+    private DotVisualState _rightDotState;
+    private bool _leftDotShown;
+    private bool _rightDotShown;
+    private float _leftDotLastWidth;
+    private float _rightDotLastWidth;
+    private bool _dotsTextureUploaded;
+
+    // Cached HMD display timing for photon-time pose prediction
+    private float _displayFrequencyHz = 90f;
+    private float _secondsFromVsyncToPhotons = 0.011f;
+    private bool _dashboardVisibleThisFrame;
+
+    // Cached per-frame controller states (avoid duplicate OpenVR IPC calls per tick)
+    private uint _leftControllerIdx = OpenVR.k_unTrackedDeviceIndexInvalid;
+    private uint _rightControllerIdx = OpenVR.k_unTrackedDeviceIndexInvalid;
+    private VRControllerState_t _leftControllerState;
+    private VRControllerState_t _rightControllerState;
+    private bool _leftControllerStateValid;
+    private bool _rightControllerStateValid;
 
     // Wrist mini button state
     private bool _wristCurrentlyShown;
@@ -87,10 +123,31 @@ public sealed class OpenVrOverlayHost : IDisposable
     public bool ForceShowCalibrationBeams { get; set; }
     public string LastError { get; private set; } = string.Empty;
 
+    public int RecommendedFrameIntervalMs
+    {
+        get
+        {
+            if (!IsConnected)
+            {
+                return 16;
+            }
+            bool anyActiveSurface = WorldOverlayVisible ||
+                                    _wristCurrentlyShown ||
+                                    ForceShowCalibrationBeams ||
+                                    _dashboardVisibleThisFrame;
+            if (!anyActiveSurface)
+            {
+                return 20;
+            }
+            return Math.Clamp((int)MathF.Floor(1000f / Math.Clamp(_displayFrequencyHz, 60f, 144f)), 7, 11);
+        }
+    }
+
     public event Action? QuitRequested;
     public event Action<bool>? WorldVisibilityChanged;
 
     private readonly record struct BeamVisualState(bool Active, uint DeviceIndex, float LengthMeters);
+    private readonly record struct DotVisualState(bool Active, Vector3 WorldHitPoint, bool IsPressed);
 
     public OpenVrOverlayHost(OverlayPanelModel model, OverlaySettings settings)
     {
@@ -241,7 +298,7 @@ public sealed class OpenVrOverlayHost : IDisposable
             if (initError != EVRInitError.None || _vrSystem == null)
             {
                 LastError = initError.ToString();
-                _model.SetSteamVrStatus(false, "SteamVR: 未接続（プレビュー）", WorldOverlayVisible);
+                _model.SetSteamVrStatus(false, "SteamVR: 未接続", WorldOverlayVisible);
                 return false;
             }
 
@@ -258,7 +315,10 @@ public sealed class OpenVrOverlayHost : IDisposable
             _wristTextureBridge ??= new D3D11TextureBridge(WristButtonRenderer.Width, WristButtonRenderer.Height);
             _leftBeamTextureBridge ??= new D3D11TextureBridge(LaserBeamRenderer.Width, LaserBeamRenderer.Height);
             _rightBeamTextureBridge ??= new D3D11TextureBridge(LaserBeamRenderer.Width, LaserBeamRenderer.Height);
+            _leftDotTextureBridge ??= new D3D11TextureBridge(PointerDotRenderer.Size, PointerDotRenderer.Size);
+            _rightDotTextureBridge ??= new D3D11TextureBridge(PointerDotRenderer.Size, PointerDotRenderer.Size);
 
+            QueryHmdDisplayTiming();
             CreateOverlays();
             RecenterInFrontOfHmd();
 
@@ -267,7 +327,9 @@ public sealed class OpenVrOverlayHost : IDisposable
             _thumbUploadedOnce = false;
             _wristTextureUploadedOnce = false;
             _beamsTextureUploaded = false;
+            _dotsTextureUploaded = false;
             _dashboardWasVisible = false;
+            _dashboardVisibleThisFrame = false;
             _wristTransformDirty = true;
             _shortcutDetector.Reset();
 
@@ -336,6 +398,57 @@ public sealed class OpenVrOverlayHost : IDisposable
 
         CreateBeamOverlay(LeftBeamOverlayKey, "ToraSpeech Beam Left", ref _leftBeamHandle);
         CreateBeamOverlay(RightBeamOverlayKey, "ToraSpeech Beam Right", ref _rightBeamHandle);
+        CreateDotOverlay(LeftDotOverlayKey, "ToraSpeech Dot Left", ref _leftDotHandle);
+        CreateDotOverlay(RightDotOverlayKey, "ToraSpeech Dot Right", ref _rightDotHandle);
+    }
+
+    private void QueryHmdDisplayTiming()
+    {
+        _displayFrequencyHz = 90f;
+        _secondsFromVsyncToPhotons = 0.011f;
+        if (_vrSystem == null)
+        {
+            return;
+        }
+
+        var freqErr = ETrackedPropertyError.TrackedProp_Success;
+        float freq = _vrSystem.GetFloatTrackedDeviceProperty(
+            OpenVR.k_unTrackedDeviceIndex_Hmd,
+            ETrackedDeviceProperty.Prop_DisplayFrequency_Float,
+            ref freqErr);
+        if (freqErr == ETrackedPropertyError.TrackedProp_Success && freq >= 60f && freq <= 180f)
+        {
+            _displayFrequencyHz = freq;
+        }
+
+        var photonErr = ETrackedPropertyError.TrackedProp_Success;
+        float vsyncToPhotons = _vrSystem.GetFloatTrackedDeviceProperty(
+            OpenVR.k_unTrackedDeviceIndex_Hmd,
+            ETrackedDeviceProperty.Prop_SecondsFromVsyncToPhotons_Float,
+            ref photonErr);
+        if (photonErr == ETrackedPropertyError.TrackedProp_Success && vsyncToPhotons >= 0f && vsyncToPhotons <= 0.05f)
+        {
+            _secondsFromVsyncToPhotons = vsyncToPhotons;
+        }
+    }
+
+    private float ComputePredictedPoseSeconds()
+    {
+        if (_vrSystem == null)
+        {
+            return 0f;
+        }
+
+        float secondsSinceLastVsync = 0f;
+        ulong frameCounter = 0;
+        if (!_vrSystem.GetTimeSinceLastVsync(ref secondsSinceLastVsync, ref frameCounter))
+        {
+            return _secondsFromVsyncToPhotons;
+        }
+
+        float frameDuration = 1f / Math.Clamp(_displayFrequencyHz, 60f, 180f);
+        float predicted = frameDuration - secondsSinceLastVsync + _secondsFromVsyncToPhotons;
+        return Math.Clamp(predicted, 0f, 0.05f);
     }
 
     private void CreateBeamOverlay(string key, string name, ref ulong handle)
@@ -353,6 +466,42 @@ public sealed class OpenVrOverlayHost : IDisposable
             _vrOverlay.SetOverlayAlpha(handle, 0.92f);
             _vrOverlay.HideOverlay(handle);
         }
+    }
+
+    private void CreateDotOverlay(string key, string name, ref ulong handle)
+    {
+        if (_vrOverlay == null)
+        {
+            return;
+        }
+
+        var err = _vrOverlay.CreateOverlay(key, name, ref handle);
+        if (err == EVROverlayError.None && handle != OpenVR.k_ulOverlayHandleInvalid)
+        {
+            _vrOverlay.SetOverlayWidthInMeters(handle, 0.022f);
+            _vrOverlay.SetOverlayCurvature(handle, 0f);
+            _vrOverlay.SetOverlayAlpha(handle, 0.98f);
+            _vrOverlay.HideOverlay(handle);
+        }
+    }
+
+    public static HmdMatrix34_t BuildPointerDotTransform(
+        HmdMatrix34_t panelTransform,
+        Vector3 worldHitPoint,
+        float surfaceOffsetMeters = PointerDotSurfaceOffsetMeters)
+    {
+        var normal = new Vector3(panelTransform.m2, panelTransform.m6, panelTransform.m10);
+        if (normal.LengthSquared() > 1e-6f)
+        {
+            normal = Vector3.Normalize(normal);
+        }
+        Vector3 pos = worldHitPoint + normal * surfaceOffsetMeters;
+        return new HmdMatrix34_t
+        {
+            m0 = panelTransform.m0, m1 = panelTransform.m1, m2 = panelTransform.m2, m3 = pos.X,
+            m4 = panelTransform.m4, m5 = panelTransform.m5, m6 = panelTransform.m6, m7 = pos.Y,
+            m8 = panelTransform.m8, m9 = panelTransform.m9, m10 = panelTransform.m10, m11 = pos.Z,
+        };
     }
 
     public void SetWorldOverlayVisible(bool visible, bool recenterWhenShown = false, bool notifyListener = false)
@@ -479,10 +628,14 @@ public sealed class OpenVrOverlayHost : IDisposable
                 return;
             }
 
-            _vrSystem.GetDeviceToAbsoluteTrackingPose(ETrackingUniverseOrigin.TrackingUniverseStanding, 0f, _poses);
+            float predictedSeconds = ComputePredictedPoseSeconds();
+            _vrSystem.GetDeviceToAbsoluteTrackingPose(ETrackingUniverseOrigin.TrackingUniverseStanding, predictedSeconds, _poses);
+            RefreshControllerStatesForFrame();
 
             _leftBeamState = default;
             _rightBeamState = default;
+            _leftDotState = default;
+            _rightDotState = default;
 
             PollControllerShortcuts();
             PollDashboardEvents();
@@ -504,6 +657,7 @@ public sealed class OpenVrOverlayHost : IDisposable
                 ref _leftTriggerHeld,
                 ref _leftGrabHeld,
                 ref _leftBeamState,
+                ref _leftDotState,
                 ref wristHoveredThisFrame);
 
             UpdateControllerInteraction(
@@ -513,6 +667,7 @@ public sealed class OpenVrOverlayHost : IDisposable
                 ref _rightTriggerHeld,
                 ref _rightGrabHeld,
                 ref _rightBeamState,
+                ref _rightDotState,
                 ref wristHoveredThisFrame);
 
             if (!wristHoveredThisFrame)
@@ -528,6 +683,7 @@ public sealed class OpenVrOverlayHost : IDisposable
             }
 
             UpdateBeamOverlays();
+            UpdateDotOverlays();
         }
         catch (Exception ex)
         {
@@ -556,13 +712,44 @@ public sealed class OpenVrOverlayHost : IDisposable
         state = new BeamVisualState(true, idx, 1.4f);
     }
 
-    private void UpdateBeamOverlays()
+    private void RefreshControllerStatesForFrame()
     {
-        ApplySingleBeam(_leftBeamHandle, _leftBeamState, ref _leftBeamShown);
-        ApplySingleBeam(_rightBeamHandle, _rightBeamState, ref _rightBeamShown);
+        _leftControllerIdx = OpenVR.k_unTrackedDeviceIndexInvalid;
+        _rightControllerIdx = OpenVR.k_unTrackedDeviceIndexInvalid;
+        _leftControllerStateValid = false;
+        _rightControllerStateValid = false;
+        if (_vrSystem == null)
+        {
+            return;
+        }
+
+        uint stateSize = (uint)Marshal.SizeOf<VRControllerState_t>();
+        _leftControllerIdx = _vrSystem.GetTrackedDeviceIndexForControllerRole(ETrackedControllerRole.LeftHand);
+        if (_leftControllerIdx != OpenVR.k_unTrackedDeviceIndexInvalid)
+        {
+            _leftControllerStateValid = _vrSystem.GetControllerState(_leftControllerIdx, ref _leftControllerState, stateSize);
+        }
+
+        _rightControllerIdx = _vrSystem.GetTrackedDeviceIndexForControllerRole(ETrackedControllerRole.RightHand);
+        if (_rightControllerIdx != OpenVR.k_unTrackedDeviceIndexInvalid)
+        {
+            _rightControllerStateValid = _vrSystem.GetControllerState(_rightControllerIdx, ref _rightControllerState, stateSize);
+        }
     }
 
-    private void ApplySingleBeam(ulong handle, BeamVisualState state, ref bool isShown)
+    private void UpdateBeamOverlays()
+    {
+        ApplySingleBeam(_leftBeamHandle, _leftBeamState, ref _leftBeamShown, ref _leftBeamLastDevice, ref _leftBeamLastLen, ref _leftBeamLastPitch);
+        ApplySingleBeam(_rightBeamHandle, _rightBeamState, ref _rightBeamShown, ref _rightBeamLastDevice, ref _rightBeamLastLen, ref _rightBeamLastPitch);
+    }
+
+    private void ApplySingleBeam(
+        ulong handle,
+        BeamVisualState state,
+        ref bool isShown,
+        ref uint lastDevice,
+        ref float lastLen,
+        ref float lastPitch)
     {
         if (_vrOverlay == null || handle == OpenVR.k_ulOverlayHandleInvalid)
         {
@@ -580,9 +767,65 @@ public sealed class OpenVrOverlayHost : IDisposable
         }
 
         float len = MathF.Max(0.02f, state.LengthMeters);
-        var relTransform = BuildControllerRelativeBeamTransform(_settings.PointerPitchDegrees, len);
-        _vrOverlay.SetOverlayWidthInMeters(handle, len);
-        _vrOverlay.SetOverlayTransformTrackedDeviceRelative(handle, state.DeviceIndex, ref relTransform);
+        float pitch = _settings.PointerPitchDegrees;
+        bool needUpdate = !isShown ||
+                          lastDevice != state.DeviceIndex ||
+                          MathF.Abs(lastLen - len) > 0.001f ||
+                          MathF.Abs(lastPitch - pitch) > 0.01f;
+
+        if (needUpdate)
+        {
+            var relTransform = BuildControllerRelativeBeamTransform(pitch, len);
+            _vrOverlay.SetOverlayWidthInMeters(handle, len);
+            _vrOverlay.SetOverlayTransformTrackedDeviceRelative(handle, state.DeviceIndex, ref relTransform);
+            lastDevice = state.DeviceIndex;
+            lastLen = len;
+            lastPitch = pitch;
+        }
+
+        if (!isShown)
+        {
+            _vrOverlay.ShowOverlay(handle);
+            isShown = true;
+        }
+    }
+
+    private void UpdateDotOverlays()
+    {
+        ApplySingleDot(_leftDotHandle, _leftDotState, ref _leftDotShown, ref _leftDotLastWidth);
+        ApplySingleDot(_rightDotHandle, _rightDotState, ref _rightDotShown, ref _rightDotLastWidth);
+    }
+
+    private void ApplySingleDot(ulong handle, DotVisualState state, ref bool isShown, ref float lastWidth)
+    {
+        if (_vrOverlay == null || handle == OpenVR.k_ulOverlayHandleInvalid)
+        {
+            return;
+        }
+
+        if (!state.Active)
+        {
+            if (isShown)
+            {
+                _vrOverlay.HideOverlay(handle);
+                isShown = false;
+            }
+            return;
+        }
+
+        float baseDiameter = Math.Clamp(_settings.PanelWidthMeters * 0.025f, 0.016f, 0.030f);
+        float width = state.IsPressed ? baseDiameter * 0.80f : baseDiameter;
+        if (!isShown || MathF.Abs(lastWidth - width) > 0.0005f)
+        {
+            _vrOverlay.SetOverlayWidthInMeters(handle, width);
+            lastWidth = width;
+        }
+
+        var dotTransform = BuildPointerDotTransform(_worldTransform, state.WorldHitPoint);
+        _vrOverlay.SetOverlayTransformAbsolute(
+            handle,
+            ETrackingUniverseOrigin.TrackingUniverseStanding,
+            ref dotTransform);
 
         if (!isShown)
         {
@@ -619,11 +862,8 @@ public sealed class OpenVrOverlayHost : IDisposable
             return;
         }
 
-        uint leftIdx = _vrSystem.GetTrackedDeviceIndexForControllerRole(ETrackedControllerRole.LeftHand);
-        uint rightIdx = _vrSystem.GetTrackedDeviceIndexForControllerRole(ETrackedControllerRole.RightHand);
-
-        (bool leftPrimary, bool leftSecondary, bool leftGrip) = ReadShortcutButtons(leftIdx);
-        (bool rightPrimary, bool rightSecondary, bool rightGrip) = ReadShortcutButtons(rightIdx);
+        (bool leftPrimary, bool leftSecondary, bool leftGrip) = ExtractShortcutButtons(_leftControllerState, _leftControllerStateValid);
+        (bool rightPrimary, bool rightSecondary, bool rightGrip) = ExtractShortcutButtons(_rightControllerState, _rightControllerStateValid);
 
         var snapshot = new ControllerButtonsSnapshot(
             leftPrimary,
@@ -640,8 +880,8 @@ public sealed class OpenVrOverlayHost : IDisposable
             _model.SetLog(nextVisible ? "コントローラー操作でパネルを表示しました。" : "コントローラー操作でパネルを非表示にしました。");
 
             uint hapticIdx = _settings.ControllerToggleShortcut.StartsWith("right_", StringComparison.OrdinalIgnoreCase)
-                ? rightIdx
-                : leftIdx;
+                ? _rightControllerIdx
+                : _leftControllerIdx;
             if (hapticIdx != OpenVR.k_unTrackedDeviceIndexInvalid)
             {
                 _vrSystem.TriggerHapticPulse(hapticIdx, 0, 1800);
@@ -649,16 +889,11 @@ public sealed class OpenVrOverlayHost : IDisposable
         }
     }
 
-    private (bool primaryPressed, bool secondaryPressed, bool gripPressed) ReadShortcutButtons(uint deviceIndex)
+    private static (bool primaryPressed, bool secondaryPressed, bool gripPressed) ExtractShortcutButtons(
+        VRControllerState_t state,
+        bool valid)
     {
-        if (_vrSystem == null || deviceIndex == OpenVR.k_unTrackedDeviceIndexInvalid)
-        {
-            return (false, false, false);
-        }
-
-        var state = new VRControllerState_t();
-        uint stateSize = (uint)Marshal.SizeOf<VRControllerState_t>();
-        if (!_vrSystem.GetControllerState(deviceIndex, ref state, stateSize))
+        if (!valid)
         {
             return (false, false, false);
         }
@@ -786,10 +1021,12 @@ public sealed class OpenVrOverlayHost : IDisposable
     {
         if (_vrOverlay == null || _dashboardHandle == OpenVR.k_ulOverlayHandleInvalid)
         {
+            _dashboardVisibleThisFrame = false;
             return;
         }
 
         bool dashVisible = _vrOverlay.IsOverlayVisible(_dashboardHandle);
+        _dashboardVisibleThisFrame = dashVisible;
         if (!dashVisible)
         {
             _dashboardMouseHeld = false;
@@ -839,6 +1076,7 @@ public sealed class OpenVrOverlayHost : IDisposable
         ref bool triggerHeld,
         ref bool grabHeld,
         ref BeamVisualState beamState,
+        ref DotVisualState dotState,
         ref bool wristHoveredThisFrame)
     {
         if (_vrSystem == null || _vrOverlay == null)
@@ -846,7 +1084,7 @@ public sealed class OpenVrOverlayHost : IDisposable
             return;
         }
 
-        uint deviceIndex = _vrSystem.GetTrackedDeviceIndexForControllerRole(role);
+        uint deviceIndex = role == ETrackedControllerRole.LeftHand ? _leftControllerIdx : _rightControllerIdx;
         if (deviceIndex == OpenVR.k_unTrackedDeviceIndexInvalid || deviceIndex >= _poses.Length)
         {
             if (_dragControllerRole == role)
@@ -883,7 +1121,14 @@ public sealed class OpenVrOverlayHost : IDisposable
             return;
         }
 
-        bool newTriggerHeld = ReadTriggerAndGrab(deviceIndex, triggerHeld, grabHeld, out bool newGrabHeld, out float stickY);
+        bool isLeft = role == ETrackedControllerRole.LeftHand;
+        bool newTriggerHeld = ExtractTriggerAndGrab(
+            isLeft ? _leftControllerState : _rightControllerState,
+            isLeft ? _leftControllerStateValid : _rightControllerStateValid,
+            triggerHeld,
+            grabHeld,
+            out bool newGrabHeld,
+            out float stickY);
 
         // Continue active Grab drag smoothly while grip is held
         if (_dragControllerRole == role)
@@ -962,7 +1207,7 @@ public sealed class OpenVrOverlayHost : IDisposable
         }
 
         Vector3 hitPoint = origin + dir * mainDist;
-        beamState = new BeamVisualState(true, deviceIndex, mainDist);
+        beamState = new BeamVisualState(true, deviceIndex, MathF.Max(0.02f, mainDist - PointerDotSurfaceOffsetMeters));
 
         // Start panel drag on Grab press while aiming anywhere at the panel
         if (!grabHeld && newGrabHeld && _dragControllerRole == null)
@@ -987,6 +1232,8 @@ public sealed class OpenVrOverlayHost : IDisposable
         {
             return;
         }
+
+        dotState = new DotVisualState(true, hitPoint, newTriggerHeld);
 
         float px = mainU * OverlayPanelModel.PanelWidth;
         float py = (1f - mainV) * OverlayPanelModel.PanelHeight;
@@ -1036,18 +1283,17 @@ public sealed class OpenVrOverlayHost : IDisposable
         }
     }
 
-    private bool ReadTriggerAndGrab(uint deviceIndex, bool previousTrigger, bool previousGrab, out bool grabHeld, out float stickY)
+    private static bool ExtractTriggerAndGrab(
+        VRControllerState_t state,
+        bool valid,
+        bool previousTrigger,
+        bool previousGrab,
+        out bool grabHeld,
+        out float stickY)
     {
         grabHeld = false;
         stickY = 0f;
-        if (_vrSystem == null)
-        {
-            return false;
-        }
-
-        var state = new VRControllerState_t();
-        uint stateSize = (uint)Marshal.SizeOf<VRControllerState_t>();
-        if (!_vrSystem.GetControllerState(deviceIndex, ref state, stateSize))
+        if (!valid)
         {
             return false;
         }
@@ -1109,8 +1355,34 @@ public sealed class OpenVrOverlayHost : IDisposable
                 _beamsTextureUploaded = true;
             }
 
-            bool dashVisible = _dashboardHandle != OpenVR.k_ulOverlayHandleInvalid &&
-                               _vrOverlay.IsOverlayVisible(_dashboardHandle);
+            if (!_dotsTextureUploaded &&
+                _leftDotTextureBridge != null &&
+                _rightDotTextureBridge != null &&
+                _leftDotHandle != OpenVR.k_ulOverlayHandleInvalid &&
+                _rightDotHandle != OpenVR.k_ulOverlayHandleInvalid)
+            {
+                _leftDotTextureBridge.UploadBitmap(_leftDotRenderer.Canvas);
+                var leftDotTex = new Texture_t
+                {
+                    handle = _leftDotTextureBridge.TexturePointer,
+                    eType = ETextureType.DirectX,
+                    eColorSpace = EColorSpace.Auto,
+                };
+                _vrOverlay.SetOverlayTexture(_leftDotHandle, ref leftDotTex);
+
+                _rightDotTextureBridge.UploadBitmap(_rightDotRenderer.Canvas);
+                var rightDotTex = new Texture_t
+                {
+                    handle = _rightDotTextureBridge.TexturePointer,
+                    eType = ETextureType.DirectX,
+                    eColorSpace = EColorSpace.Auto,
+                };
+                _vrOverlay.SetOverlayTexture(_rightDotHandle, ref rightDotTex);
+
+                _dotsTextureUploaded = true;
+            }
+
+            bool dashVisible = _dashboardVisibleThisFrame;
             bool dashJustShown = dashVisible && !_dashboardWasVisible;
             _dashboardWasVisible = dashVisible;
 
@@ -1173,7 +1445,7 @@ public sealed class OpenVrOverlayHost : IDisposable
     {
         EndDrag();
         ShutdownOpenVr();
-        _model.SetSteamVrStatus(false, "SteamVR: 未接続（プレビュー）", WorldOverlayVisible);
+        _model.SetSteamVrStatus(false, "SteamVR: 未接続", WorldOverlayVisible);
     }
 
     private void ShutdownOpenVr()
@@ -1186,12 +1458,26 @@ public sealed class OpenVrOverlayHost : IDisposable
             DestroyIfValid(ref _wristHandle);
             DestroyIfValid(ref _leftBeamHandle);
             DestroyIfValid(ref _rightBeamHandle);
+            DestroyIfValid(ref _leftDotHandle);
+            DestroyIfValid(ref _rightDotHandle);
         }
 
         _wristCurrentlyShown = false;
         _leftBeamShown = false;
         _rightBeamShown = false;
+        _leftBeamLastDevice = OpenVR.k_unTrackedDeviceIndexInvalid;
+        _rightBeamLastDevice = OpenVR.k_unTrackedDeviceIndexInvalid;
+        _leftBeamLastLen = 0f;
+        _rightBeamLastLen = 0f;
+        _leftBeamLastPitch = float.NaN;
+        _rightBeamLastPitch = float.NaN;
         _beamsTextureUploaded = false;
+        _leftDotShown = false;
+        _rightDotShown = false;
+        _leftDotLastWidth = 0f;
+        _rightDotLastWidth = 0f;
+        _dotsTextureUploaded = false;
+        _dashboardVisibleThisFrame = false;
         _wristAttachedDevice = OpenVR.k_unTrackedDeviceIndexInvalid;
 
         if (_vrSystem != null)
@@ -1222,8 +1508,14 @@ public sealed class OpenVrOverlayHost : IDisposable
         _leftBeamTextureBridge = null;
         _rightBeamTextureBridge?.Dispose();
         _rightBeamTextureBridge = null;
+        _leftDotTextureBridge?.Dispose();
+        _leftDotTextureBridge = null;
+        _rightDotTextureBridge?.Dispose();
+        _rightDotTextureBridge = null;
         _wristRenderer.Dispose();
         _leftBeamRenderer.Dispose();
         _rightBeamRenderer.Dispose();
+        _leftDotRenderer.Dispose();
+        _rightDotRenderer.Dispose();
     }
 }

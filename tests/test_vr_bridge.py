@@ -168,6 +168,89 @@ class VROverlayBridgeTests(unittest.TestCase):
         finally:
             server.stop()
 
+    def test_vr_overlay_starts_off_and_does_not_persist_enabled_state(self) -> None:
+        from ui.chat_to_speech_frame import ChatToSpeechFrame
+
+        class DummyToggle:
+            def __init__(self) -> None:
+                self.value = True
+                self.label = ""
+
+            def SetValue(self, value: bool) -> None:
+                self.value = bool(value)
+
+            def GetValue(self) -> bool:
+                return self.value
+
+            def SetLabel(self, label: str) -> None:
+                self.label = label
+
+        class DummyBridge:
+            def __init__(self) -> None:
+                self.started = False
+                self.launched = False
+
+            def start(self, *, host: str, port: int) -> int:
+                self.started = True
+                return port
+
+            def stop(self, *, terminate_overlay: bool = True) -> None:
+                self.started = False
+
+            def launch_overlay(self, _exe_path: str) -> bool:
+                self.launched = True
+                return True
+
+        saved_calls = 0
+
+        class DummyFrame:
+            def __init__(self) -> None:
+                self.config = {"vr_overlay": {"enabled": True, "auto_launch": False, "host": "127.0.0.1", "port": 18765}}
+                self.vr_auto_launch_checkbox = DummyToggle()
+                self.vr_overlay_toggle_btn = DummyToggle()
+                self.vr_bridge = DummyBridge()
+                self._vr_typing = False
+                self.logs: list[str] = []
+
+            def _get_vr_overlay_config(self) -> dict:
+                return ChatToSpeechFrame._get_vr_overlay_config(self)  # type: ignore[arg-type]
+
+            def _update_vr_overlay_status_ui(self) -> None:
+                pass
+
+            def _refresh_vr_state_cache(self, *, broadcast: bool) -> None:
+                pass
+
+            def _sync_typing_signal(self) -> None:
+                pass
+
+            def append_log(self, msg: str) -> None:
+                self.logs.append(msg)
+
+            def _save_config_to_disk(self) -> bool:
+                nonlocal saved_calls
+                saved_calls += 1
+                return True
+
+        frame = DummyFrame()
+        ChatToSpeechFrame._apply_vr_overlay_startup_config(frame)  # type: ignore[arg-type]
+        self.assertFalse(frame.vr_overlay_toggle_btn.GetValue())
+        self.assertEqual(frame.vr_overlay_toggle_btn.label, "VRオーバーレイ: OFF")
+        self.assertFalse(frame.vr_bridge.started)
+        self.assertFalse(frame.config["vr_overlay"]["enabled"])
+        self.assertFalse(frame.vr_auto_launch_checkbox.GetValue())
+
+        ChatToSpeechFrame._enable_vr_overlay(frame)  # type: ignore[arg-type]
+        self.assertTrue(frame.vr_overlay_toggle_btn.GetValue())
+        self.assertTrue(frame.vr_bridge.started)
+        self.assertFalse(frame.config["vr_overlay"]["enabled"])
+        self.assertEqual(saved_calls, 0)
+
+        ChatToSpeechFrame._disable_vr_overlay(frame)  # type: ignore[arg-type]
+        self.assertFalse(frame.vr_overlay_toggle_btn.GetValue())
+        self.assertFalse(frame.vr_bridge.started)
+        self.assertEqual(saved_calls, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
