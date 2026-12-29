@@ -1,0 +1,1149 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ToraSpeech Web UI</title>
+<style>
+  :root {
+    --ink: #1a1a1a;
+    --ink-soft: #44484d;
+    --page: #eef0f2;
+    --panel: #ffffff;
+    --line: #c9ced4;
+    --line-soft: #e2e5e9;
+    --accent: #0b57d0;
+    --accent-ink: #ffffff;
+    --accent-soft: #e8f0fe;
+    --rec: #b3261e;
+    --ok: #137333;
+    --log-bg: #202124;
+    --log-ink: #e8eaed;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--page);
+    color: var(--ink);
+    font-family: "Noto Sans JP", "Hiragino Kaku Gothic ProN", "Hiragino Sans",
+                 "Yu Gothic UI", "Yu Gothic", Meiryo, sans-serif;
+    font-size: 16px;
+    line-height: 1.7;
+    letter-spacing: 0.02em;
+  }
+  header {
+    background: var(--panel);
+    border-bottom: 2px solid var(--ink);
+    padding: 10px 20px;
+    display: flex;
+    align-items: baseline;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  header h1 {
+    font-size: 20px;
+    line-height: 1.4;
+    margin: 0;
+    font-weight: 700;
+  }
+  header .edition { color: var(--ink-soft); font-size: 13px; }
+  header .chips { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; }
+  .chip {
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 1px 12px;
+    font-size: 13px;
+    background: var(--panel);
+    white-space: nowrap;
+  }
+  .chip .dot {
+    display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+    background: #9aa0a6; margin-right: 6px; vertical-align: 1px;
+  }
+  .chip.on .dot { background: var(--ok); }
+  .chip.rec .dot { background: var(--rec); }
+  main {
+    max-width: 920px;
+    margin: 0 auto;
+    padding: 20px 16px 40px;
+  }
+  section {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-top: 3px solid var(--ink);
+    padding: 16px 20px 20px;
+    margin-bottom: 20px;
+  }
+  section.accent-top { border-top-color: var(--accent); }
+  h2 {
+    font-size: 17px;
+    line-height: 1.5;
+    margin: 0 0 12px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--line-soft);
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+  }
+  h2 .state { margin-left: auto; font-size: 13px; font-weight: 400; color: var(--ink-soft); }
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin: 10px 0;
+  }
+  .row label { font-size: 14px; color: var(--ink-soft); min-width: 5.5em; }
+  .row label.inline { min-width: 0; color: var(--ink); font-size: 15px; }
+  button, select, input[type="number"], textarea {
+    font: inherit;
+    font-size: 15px;
+    color: var(--ink);
+  }
+  button {
+    background: var(--panel);
+    border: 1px solid var(--ink-soft);
+    border-radius: 4px;
+    padding: 6px 16px;
+    cursor: pointer;
+    line-height: 1.5;
+  }
+  button:hover { background: var(--accent-soft); }
+  button:disabled { opacity: 0.45; cursor: default; }
+  button:disabled:hover { background: var(--panel); }
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 700;
+  }
+  button.primary:hover { background: #0842a0; }
+  button.toggle-on {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 700;
+    min-width: 11em;
+  }
+  button.toggle-off { min-width: 11em; }
+  button.ptt {
+    min-width: 12em;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: none;
+  }
+  button.ptt.active { background: var(--rec); border-color: var(--rec); color: #fff; }
+  kbd.key {
+    font: inherit;
+    font-size: 14px;
+    background: var(--panel);
+    border: 1px solid var(--ink-soft);
+    border-bottom-width: 2px;
+    border-radius: 4px;
+    padding: 2px 10px;
+  }
+  select {
+    background: var(--panel);
+    border: 1px solid var(--ink-soft);
+    border-radius: 4px;
+    padding: 6px 8px;
+    max-width: 100%;
+  }
+  select.grow { flex: 1 1 260px; }
+  input[type="number"] {
+    border: 1px solid var(--ink-soft);
+    border-radius: 4px;
+    padding: 6px 8px;
+    width: 6.5em;
+  }
+  input[type="range"] { accent-color: var(--accent); width: 180px; }
+  input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .meter {
+    flex: 1 1 200px;
+    height: 14px;
+    background: var(--line-soft);
+    border: 1px solid var(--line);
+    position: relative;
+    min-width: 140px;
+  }
+  .meter > div {
+    position: absolute; inset: 0 auto 0 0;
+    width: 0%;
+    background: var(--accent);
+    transition: width 90ms linear;
+  }
+  .meter.speaking > div { background: var(--rec); }
+  .rms { font-variant-numeric: tabular-nums; font-size: 14px; color: var(--ink-soft); min-width: 4em; }
+  .kv { display: grid; grid-template-columns: 7.5em 1fr; gap: 4px 14px; font-size: 15px; }
+  .kv dt { color: var(--ink-soft); }
+  .kv dd { margin: 0; overflow-wrap: anywhere; }
+  .device-box {
+    border: 1px solid var(--line);
+    max-height: 300px;
+    overflow-y: auto;
+    padding: 4px 12px;
+    margin: 6px 0;
+  }
+  .device-group {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--ink-soft);
+    margin: 10px 0 2px;
+    padding-bottom: 2px;
+    border-bottom: 1px solid var(--ink);
+  }
+  .device-group:first-child { margin-top: 4px; }
+  .devices { list-style: none; margin: 6px 0; padding: 0; }
+  .devices li {
+    display: flex; align-items: center; gap: 10px;
+    padding: 5px 0; border-bottom: 1px solid var(--line-soft);
+  }
+  .devices li:last-child { border-bottom: none; }
+  .devices .name { flex: 1 1 auto; overflow-wrap: anywhere; font-size: 14px; }
+  .devices button { padding: 2px 10px; font-size: 13px; }
+  textarea {
+    width: 100%;
+    min-height: 5.2em;
+    border: 1px solid var(--ink-soft);
+    border-radius: 4px;
+    padding: 8px 10px;
+    line-height: 1.7;
+    resize: vertical;
+  }
+  .count { font-size: 13px; color: var(--ink-soft); }
+  .phrases { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .phrases button { padding: 8px 10px; text-align: center; }
+  #log {
+    background: var(--log-bg);
+    color: var(--log-ink);
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 12.5px;
+    line-height: 1.6;
+    padding: 12px 14px;
+    height: 220px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    margin: 0;
+  }
+  .note { font-size: 13px; color: var(--ink-soft); }
+  .err { color: var(--rec); }
+  .tabbar {
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+    border-bottom: 2px solid var(--ink);
+    margin-bottom: 20px;
+  }
+  .tabbar button {
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    padding: 8px 18px;
+    font-size: 16px;
+    color: var(--ink-soft);
+  }
+  .tabbar button:hover { background: var(--accent-soft); }
+  .tabbar button.active {
+    color: var(--ink);
+    font-weight: 700;
+    box-shadow: inset 0 -3px 0 var(--accent);
+  }
+  .wave-wrap {
+    border: 1px solid var(--line);
+    background: #fbfcfe;
+    padding: 8px 10px;
+  }
+  canvas.wave { display: block; width: 100%; height: 110px; }
+  .latency-big {
+    font-size: 34px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.3;
+  }
+  .latency-big .unit { font-size: 16px; font-weight: 400; color: var(--ink-soft); }
+  .history { list-style: none; margin: 6px 0 0; padding: 0; font-size: 14px; }
+  .history li {
+    display: flex; gap: 14px; align-items: baseline;
+    padding: 4px 0; border-bottom: 1px solid var(--line-soft);
+  }
+  .history li:last-child { border-bottom: none; }
+  .history .ms { font-variant-numeric: tabular-nums; font-weight: 700; min-width: 6em; }
+  .history .tx { overflow-wrap: anywhere; }
+  .param { padding: 12px 0; border-bottom: 1px solid var(--line-soft); }
+  .param:last-child { border-bottom: none; }
+  .param .p-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .param .p-label { font-weight: 700; font-size: 15px; }
+  .param .p-rec { font-size: 13px; color: var(--ink-soft); }
+  .param .p-help { font-size: 14px; color: var(--ink-soft); margin: 4px 0 0; }
+  .param .p-note { font-size: 13px; color: var(--ink-soft); margin: 2px 0 0; }
+  .msg { font-size: 14px; }
+  .msg.ok { color: var(--ok); }
+  .msg.ng { color: var(--rec); }
+  footer { max-width: 920px; margin: 0 auto; padding: 0 16px 32px; }
+  @media (max-width: 560px) {
+    main { padding: 12px 8px 32px; }
+    section { padding: 12px 12px 16px; }
+    .phrases { grid-template-columns: 1fr; }
+    header .chips { margin-left: 0; }
+    .kv { grid-template-columns: 6em 1fr; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>ToraSpeech</h1>
+  <span class="edition">Web UI（実験版）</span>
+  <div class="chips">
+    <span class="chip" id="chip-input"><span class="dot"></span>音声入力 <span id="chip-input-text">OFF</span></span>
+    <span class="chip" id="chip-output"><span class="dot"></span>音声出力 <span id="chip-output-text">--</span></span>
+    <span class="chip">Queue <span id="chip-queue">0</span></span>
+    <span class="chip" id="chip-conn"><span class="dot"></span><span id="chip-conn-text">接続中</span></span>
+  </div>
+</header>
+
+<main>
+  <nav class="tabbar" aria-label="画面切替">
+    <button type="button" id="tab-main" class="active" aria-selected="true">メイン</button>
+    <button type="button" id="tab-test" aria-selected="false">変換テスト</button>
+    <button type="button" id="tab-advanced" aria-selected="false">高度なオプション</button>
+  </nav>
+
+  <div id="panel-main">
+  <!-- 音声入力 -->
+  <section class="accent-top" aria-labelledby="h-input">
+    <h2 id="h-input">音声入力<span class="state" id="input-status">--</span></h2>
+    <div class="row">
+      <button type="button" id="input-toggle" class="toggle-off">音声入力: OFF</button>
+      <label for="input-mode">モード</label>
+      <select id="input-mode">
+        <option value="auto">自動送信 (VAD)</option>
+        <option value="ptt">PTT (キー押下)</option>
+        <option value="draft">下書き</option>
+      </select>
+      <button type="button" id="ptt-btn" class="ptt" disabled>PTT録音</button>
+    </div>
+    <div class="row">
+      <label>ホットキー</label>
+      <kbd class="key" id="hotkey-binding">--</kbd>
+      <button type="button" id="hotkey-set">キーを設定</button>
+      <button type="button" id="hotkey-reset">デフォルトに戻す</button>
+      <span class="msg" id="hotkey-msg" role="status"></span>
+    </div>
+    <div class="row">
+      <span class="note">PTTモードでは、このキーでも録音できます。ブラウザが前面でなくても（Discordやゲームの操作中でも）効くグローバルキーです。既定は「無変換」キーです。「キーを設定」を押してから、使いたいキー・組み合わせ・マウスボタンを押してください（Escでキャンセル）。</span>
+    </div>
+    <div class="row">
+      <label for="input-device">入力デバイス</label>
+      <select id="input-device" class="grow"></select>
+    </div>
+    <div class="row">
+      <label>音量</label>
+      <div class="meter" id="level-meter"><div id="level-fill"></div></div>
+      <span class="rms" id="level-rms">0.000</span>
+      <label for="input-gain" class="inline">ゲイン</label>
+      <input type="number" id="input-gain" min="0.1" max="20" step="0.1" value="1.0">
+    </div>
+    <div class="row">
+      <label>最新の認識</label>
+      <span id="last-text">（まだありません）</span>
+    </div>
+    <div class="row" id="partial-row" hidden>
+      <label>認識中</label>
+      <span id="partial-text"></span>
+    </div>
+  </section>
+
+  <!-- 音声出力 -->
+  <section aria-labelledby="h-output">
+    <h2 id="h-output">音声出力<span class="state" id="output-status">--</span></h2>
+    <div class="row">
+      <button type="button" id="output-toggle" class="toggle-on">音声出力: ON</button>
+      <button type="button" id="output-stop">再生停止</button>
+      <label for="output-speed" class="inline">話速</label>
+      <input type="range" id="output-speed" min="0.5" max="2.0" step="0.1" value="1.0">
+      <span id="output-speed-text">1.0x</span>
+    </div>
+    <div class="row">
+      <label for="output-model">モデル</label>
+      <select id="output-model" class="grow"></select>
+      <label for="output-voice" class="inline">話者</label>
+      <select id="output-voice"></select>
+      <button type="button" id="models-refresh">モデル更新</button>
+    </div>
+    <div class="row"><label>出力デバイス</label><span class="note">チェックしたデバイスへ同時再生します（変更は即保存されます）</span></div>
+    <div class="device-box" id="output-devices"></div>
+  </section>
+
+  <!-- ステータス -->
+  <section aria-labelledby="h-status">
+    <h2 id="h-status">ステータス</h2>
+    <dl class="kv">
+      <dt>音声出力</dt><dd id="st-output">--</dd>
+      <dt>音声入力</dt><dd id="st-input">--</dd>
+      <dt>状態</dt><dd id="st-playback">--</dd>
+      <dt>Queue</dt><dd id="st-queue">0</dd>
+      <dt>直近の変換</dt><dd id="st-last">--</dd>
+    </dl>
+  </section>
+
+  <!-- テキスト送信 -->
+  <section aria-labelledby="h-text">
+    <h2 id="h-text">テキスト送信</h2>
+    <textarea id="text-input" aria-label="送信テキスト"></textarea>
+    <div class="row">
+      <span class="count" id="text-count">文字数: 0</span>
+      <label class="inline"><input type="checkbox" id="osc-toggle" checked> VRChat OSCテキスト送信</label>
+    </div>
+    <div class="row">
+      <button type="button" id="text-send" class="primary">送信</button>
+      <button type="button" id="text-send-keep">途中送信</button>
+      <button type="button" id="text-clear">クリア</button>
+      <button type="button" id="text-paste">貼り付け</button>
+      <button type="button" id="text-reload">設定再読込</button>
+    </div>
+  </section>
+
+  <!-- 定型文送信 -->
+  <section aria-labelledby="h-phrases">
+    <h2 id="h-phrases">定型文送信</h2>
+    <div class="phrases" id="phrases"></div>
+  </section>
+
+  <!-- ログ -->
+  <section aria-labelledby="h-log">
+    <h2 id="h-log">ログ</h2>
+    <pre id="log" aria-live="off"></pre>
+  </section>
+  </div><!-- /panel-main -->
+
+  <div id="panel-test" hidden>
+  <!-- 変換テスト -->
+  <section class="accent-top" aria-labelledby="h-test">
+    <h2 id="h-test">変換テスト<span class="state" id="test-state">--</span></h2>
+    <p class="note">変換の様子をそのまま画面収録するためのテスト画面です。入力モニターを OFF にしておくと、出力デバイスには変換後の声だけが流れます（元の声は流れません）。</p>
+    <div class="row">
+      <button type="button" id="test-toggle" class="toggle-off">変換: OFF</button>
+      <label for="test-mode">モード</label>
+      <select id="test-mode">
+        <option value="auto">自動送信 (VAD)</option>
+        <option value="ptt">PTT (キー押下)</option>
+        <option value="draft">下書き</option>
+      </select>
+      <button type="button" id="test-ptt" class="ptt" disabled>PTT録音</button>
+    </div>
+    <div class="row">
+      <button type="button" id="monitor-toggle" class="toggle-off">入力モニター: OFF</button>
+      <span class="note">ON にすると元の声も出力デバイスに流れます（変換前の声の確認用）。録画のときは OFF がおすすめです。</span>
+      <span class="err" id="monitor-error"></span>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-latency">
+    <h2 id="h-latency">遅延（言い終わり → 変換音の出だし）</h2>
+    <div class="row">
+      <span class="latency-big"><span id="latency-latest">--</span><span class="unit"> ms</span></span>
+      <span class="note">直近の発話の実測値です。発話が確定した瞬間から、変換音声の最初の音をプレイヤーが出力へ渡すまでを測っています。</span>
+    </div>
+    <ul class="history" id="latency-history"></ul>
+  </section>
+
+  <p class="note">入力と出力は同じ時間軸で表示しています（右端＝現在、左端＝9.6秒前、目盛りは1秒ごと）。変換後の波形が右にずれている分が遅延です。直近の発話では、言い終わりの位置（入力側の青線）と変換音の出だしの位置（出力側の青線）、その間の遅延を出力側の括弧で表示しています。</p>
+
+  <section aria-labelledby="h-wave-in">
+    <h2 id="h-wave-in">入力波形<span class="state">マイク入力（変換前）</span></h2>
+    <div class="wave-wrap"><canvas class="wave" id="wave-in"></canvas></div>
+  </section>
+
+  <section aria-labelledby="h-wave-out">
+    <h2 id="h-wave-out">出力波形<span class="state">変換後の音声（出力デバイスへ）</span></h2>
+    <div class="wave-wrap"><canvas class="wave" id="wave-out"></canvas></div>
+  </section>
+  </div><!-- /panel-test -->
+
+  <div id="panel-advanced" hidden>
+  <!-- 高度なオプション -->
+  <section class="accent-top" aria-labelledby="h-adv">
+    <h2 id="h-adv">高度なオプション</h2>
+    <p class="note">認識・合成の調整用パラメータです。通常は変更する必要はありません。各項目の説明と推奨値を参考に、必要なときだけ変更してください。保存すると即座に適用され、設定ファイルにも書き込まれます（再起動は不要です）。</p>
+    <div id="adv-list"></div>
+    <div class="row">
+      <button type="button" id="adv-save" class="primary">保存して適用</button>
+      <button type="button" id="adv-reset">推奨値に戻す</button>
+      <button type="button" id="adv-reload">読み直す</button>
+      <span class="msg" id="adv-msg" role="status"></span>
+    </div>
+  </section>
+  </div><!-- /panel-advanced -->
+</main>
+
+<footer>
+  <p class="note">ToraSpeech Web UI は wx 版デスクトップアプリと同じサービスを共有する実験的な画面です。wx 版と Web UI を同時に起動するとマイク／スピーカーを取り合うため、どちらか一方だけを使ってください。</p>
+</footer>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let devicesCache = null;
+let lastDraftVersion = -1;
+let lastLogText = "";
+let lastTypingSent = null;
+let phrasesRendered = "";
+let lastHotkeyCaptureState = "idle";
+
+async function api(path, body) {
+  const opts = { method: body === undefined ? "GET" : "POST", headers: {} };
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opts);
+  return res.json();
+}
+
+function setConn(ok) {
+  $("chip-conn").className = "chip" + (ok ? " on" : "");
+  $("chip-conn-text").textContent = ok ? "接続中" : "未接続";
+}
+
+async function loadDevices() {
+  devicesCache = await api("/api/devices");
+  const sel = $("input-device");
+  sel.innerHTML = "";
+  const optDefault = document.createElement("option");
+  optDefault.value = "";
+  optDefault.textContent = "(既定のマイク)";
+  sel.appendChild(optDefault);
+  for (const d of devicesCache.inputs) {
+    const o = document.createElement("option");
+    o.value = d.spec;
+    o.textContent = d.label;
+    sel.appendChild(o);
+  }
+  const box = $("output-devices");
+  box.innerHTML = "";
+  const groups = new Map();
+  for (const d of devicesCache.outputs) {
+    if (!groups.has(d.hostapi)) groups.set(d.hostapi, []);
+    groups.get(d.hostapi).push(d);
+  }
+  for (const [hostapi, devs] of groups) {
+    const heading = document.createElement("div");
+    heading.className = "device-group";
+    heading.textContent = hostapi;
+    box.appendChild(heading);
+    const ul = document.createElement("ul");
+    ul.className = "devices";
+    for (const d of devs) {
+      const li = document.createElement("li");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.dataset.spec = d.spec;
+      cb.id = "outdev-" + d.spec;
+      cb.addEventListener("change", onOutputDevicesChange);
+      const label = document.createElement("label");
+      label.className = "name";
+      label.htmlFor = cb.id;
+      label.textContent = d.label;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = "テスト";
+      btn.addEventListener("click", () => api("/api/output/test_tone", { device: d.spec }));
+      li.appendChild(cb);
+      li.appendChild(label);
+      li.appendChild(btn);
+      ul.appendChild(li);
+    }
+    box.appendChild(ul);
+  }
+}
+
+function onOutputDevicesChange() {
+  const names = Array.from(document.querySelectorAll("#output-devices input[type=checkbox]"))
+    .filter((cb) => cb.checked)
+    .map((cb) => cb.dataset.spec);
+  api("/api/output/devices", { device_names: names });
+}
+
+function syncSelect(sel, value) {
+  if (document.activeElement === sel) return;
+  if (sel.value !== value) sel.value = value;
+}
+
+function render(st) {
+  // header chips
+  $("chip-input").className = "chip" + (st.input.speaking ? " rec" : (st.input.running ? " on" : ""));
+  $("chip-input-text").textContent = st.input.running ? "ON" : (st.input.starting ? "読込中" : "OFF");
+  $("chip-output").className = "chip" + (st.output.enabled && st.output.ready ? " on" : "");
+  $("chip-output-text").textContent = st.output.enabled ? "ON" : "OFF";
+  $("chip-queue").textContent = st.playback.queue;
+
+  // input section
+  $("input-status").textContent = "音声入力: " + st.input.status + " / 音声: " + st.input.state;
+  const tog = $("input-toggle");
+  tog.textContent = st.input.starting ? "音声入力 読込中..." : (st.input.running ? "音声入力: ON" : "音声入力: OFF");
+  tog.className = st.input.running ? "toggle-on" : "toggle-off";
+  tog.disabled = st.input.starting;
+  syncSelect($("input-mode"), st.input.mode);
+  syncSelect($("input-device"), st.input.device || "");
+  const gain = $("input-gain");
+  if (document.activeElement !== gain) gain.value = st.input.gain;
+  $("level-fill").style.width = st.input.level + "%";
+  $("level-meter").className = "meter" + (st.input.speaking ? " speaking" : "");
+  $("level-rms").textContent = Number(st.input.rms).toFixed(3);
+  $("last-text").textContent = st.input.last_text ? st.input.last_text : "（まだありません）";
+  const partialRow = $("partial-row");
+  if (st.input.partial) {
+    partialRow.hidden = false;
+    $("partial-text").textContent = st.input.partial;
+  } else {
+    partialRow.hidden = true;
+  }
+  const ptt = $("ptt-btn");
+  ptt.disabled = st.input.mode !== "ptt";
+  ptt.textContent = st.input.mode === "ptt" ? "PTT録音（押している間）" : "PTT録音";
+  ptt.className = "ptt" + (st.input.ptt_active ? " active" : "");
+
+  // global PTT hotkey (host-side listener; works while unfocused)
+  const hk = st.hotkey;
+  if (hk) {
+    const bindingEl = $("hotkey-binding");
+    if (hk.capturing) {
+      bindingEl.textContent = "キーを押してください…";
+      $("hotkey-set").textContent = "キャンセル";
+    } else {
+      bindingEl.textContent = hk.binding + (hk.active ? "（押下中）" : "");
+      $("hotkey-set").textContent = "キーを設定";
+    }
+    if (hk.capture_state !== lastHotkeyCaptureState) {
+      if (hk.capture_state === "done" && hk.captured) {
+        $("hotkey-msg").textContent = "ホットキーを「" + hk.captured + "」に設定しました";
+      } else if (hk.capture_state === "cancelled" && lastHotkeyCaptureState === "capturing") {
+        $("hotkey-msg").textContent = "キャンセルしました";
+      }
+      lastHotkeyCaptureState = hk.capture_state;
+    }
+  }
+
+  // test tab controls mirror the same input state
+  $("test-state").textContent = "音声入力: " + st.input.status + " / 音声: " + st.input.state;
+  const ttog = $("test-toggle");
+  ttog.textContent = st.input.starting ? "変換 読込中..." : (st.input.running ? "変換: ON" : "変換: OFF");
+  ttog.className = st.input.running ? "toggle-on" : "toggle-off";
+  ttog.disabled = st.input.starting;
+  syncSelect($("test-mode"), st.input.mode);
+  const tptt = $("test-ptt");
+  tptt.disabled = st.input.mode !== "ptt";
+  tptt.textContent = st.input.mode === "ptt" ? "PTT録音（押している間）" : "PTT録音";
+  tptt.className = "ptt" + (st.input.ptt_active ? " active" : "");
+
+  // output section
+  $("output-status").textContent = "音声出力: " + st.output.status;
+  const otog = $("output-toggle");
+  otog.textContent = st.output.enabled ? "音声出力: ON" : "音声出力: OFF";
+  otog.className = st.output.enabled ? "toggle-on" : "toggle-off";
+  const speed = $("output-speed");
+  if (document.activeElement !== speed) speed.value = st.output.speed;
+  $("output-speed-text").textContent = Number(st.output.speed).toFixed(1) + "x";
+  const modelSel = $("output-model");
+  const modelKey = st.output.models.map((m) => m.id).join("|");
+  if (modelSel.dataset.key !== modelKey) {
+    modelSel.dataset.key = modelKey;
+    modelSel.innerHTML = "";
+    for (const m of st.output.models) {
+      const o = document.createElement("option");
+      o.value = m.id;
+      o.textContent = m.label;
+      modelSel.appendChild(o);
+    }
+  }
+  syncSelect(modelSel, st.output.model);
+  const voiceSel = $("output-voice");
+  const currentModel = st.output.models.find((m) => m.id === modelSel.value) || st.output.models.find((m) => m.id === st.output.model);
+  const voices = currentModel ? currentModel.voices : [];
+  const voiceKey = voices.join("|");
+  if (voiceSel.dataset.key !== voiceKey) {
+    voiceSel.dataset.key = voiceKey;
+    voiceSel.innerHTML = "";
+    for (const v of voices) {
+      const o = document.createElement("option");
+      o.value = v;
+      o.textContent = v;
+      voiceSel.appendChild(o);
+    }
+  }
+  syncSelect(voiceSel, st.output.voice);
+  if (devicesCache) {
+    const configured = new Set(st.output.devices_configured);
+    document.querySelectorAll("#output-devices input[type=checkbox]").forEach((cb) => {
+      if (document.activeElement !== cb) cb.checked = configured.has(cb.dataset.spec);
+    });
+  }
+
+  // status section
+  $("st-output").textContent = st.output.status + (st.output.enabled ? "" : "（OFF）");
+  $("st-input").textContent = st.input.status + " / " + st.input.state;
+  $("st-playback").textContent = st.playback.status;
+  $("st-queue").textContent = st.playback.queue;
+  let last = "--";
+  if (st.input.last_text) {
+    last = st.input.last_text;
+    if (st.input.last_asr_elapsed_ms != null) last += "（ASR " + Math.round(st.input.last_asr_elapsed_ms) + "ms）";
+    if (st.input.last_job_errors && st.input.last_job_errors.length) {
+      last += " / エラー: " + st.input.last_job_errors.join(", ");
+    }
+  }
+  $("st-last").textContent = last;
+
+  // text section
+  const limit = st.text.limit;
+  const ta = $("text-input");
+  $("text-count").textContent = "文字数: " + ta.value.length + (limit ? "/" + limit : "");
+  const osc = $("osc-toggle");
+  if (document.activeElement !== osc) osc.checked = !!st.osc.send;
+  if (st.text.draft_version !== lastDraftVersion) {
+    lastDraftVersion = st.text.draft_version;
+    if (st.text.draft && document.activeElement !== ta && !ta.value) {
+      ta.value = st.text.draft;
+      $("text-count").textContent = "文字数: " + ta.value.length + (limit ? "/" + limit : "");
+    }
+  }
+
+  // phrases
+  const pKey = st.phrases.join("\n");
+  if (pKey !== phrasesRendered) {
+    phrasesRendered = pKey;
+    const wrap = $("phrases");
+    wrap.innerHTML = "";
+    st.phrases.forEach((p, i) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = p;
+      b.addEventListener("click", () => api("/api/text/phrase", { index: i }));
+      wrap.appendChild(b);
+    });
+  }
+
+  // log
+  const logText = st.log.join("\n");
+  if (logText !== lastLogText) {
+    lastLogText = logText;
+    const pre = $("log");
+    const nearBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+    pre.textContent = logText;
+    if (nearBottom) pre.scrollTop = pre.scrollHeight;
+  }
+}
+
+async function poll() {
+  try {
+    const st = await api("/api/status");
+    setConn(true);
+    render(st);
+  } catch (e) {
+    setConn(false);
+  }
+}
+
+// --- control wiring ---
+$("input-toggle").addEventListener("click", async () => {
+  const st = await api("/api/status");
+  if (st.input.running || st.input.starting) {
+    await api("/api/input/stop", {});
+  } else {
+    await api("/api/input/start", {});
+  }
+  poll();
+});
+$("input-mode").addEventListener("change", (e) => api("/api/input/mode", { mode: e.target.value }));
+$("input-device").addEventListener("change", (e) => api("/api/input/device", { device: e.target.value }));
+$("input-gain").addEventListener("change", (e) => api("/api/input/gain", { gain: parseFloat(e.target.value) }));
+
+const pttBtn = $("ptt-btn");
+const pttOn = (e) => { e.preventDefault(); api("/api/input/ptt", { pressed: true }); };
+const pttOff = () => api("/api/input/ptt", { pressed: false });
+pttBtn.addEventListener("pointerdown", pttOn);
+pttBtn.addEventListener("pointerup", pttOff);
+pttBtn.addEventListener("pointerleave", pttOff);
+pttBtn.addEventListener("pointercancel", pttOff);
+window.addEventListener("blur", pttOff);
+
+// --- global PTT hotkey setting ---
+$("hotkey-set").addEventListener("click", async () => {
+  const st = await api("/api/status");
+  if (st.hotkey && st.hotkey.capturing) {
+    await api("/api/hotkey/capture_cancel", {});
+  } else {
+    $("hotkey-msg").textContent = "使いたいキーを押してください（Escでキャンセル）";
+    await api("/api/hotkey/capture", {});
+  }
+  poll();
+});
+$("hotkey-reset").addEventListener("click", async () => {
+  const res = await api("/api/hotkey/reset", {});
+  $("hotkey-msg").textContent = res.ok ? "デフォルト（無変換）に戻しました" : "戻せませんでした: " + res.result;
+  poll();
+});
+// Typing guard: while a text field in this page has focus, tell the
+// host so a plain character-key hotkey binding does not fire PTT from
+// ordinary typing. Combos / function keys / mouse buttons are never
+// suppressed host-side, and the guard ends when focus leaves the field.
+let hotkeyTypingSent = false;
+function setHotkeyTyping(active) {
+  if (active === hotkeyTypingSent) return;
+  hotkeyTypingSent = active;
+  api("/api/hotkey/typing", { active });
+}
+function isTextEntry(el) {
+  if (!el) return false;
+  if (el.tagName === "TEXTAREA") return true;
+  if (el.tagName !== "INPUT") return false;
+  const t = (el.type || "text").toLowerCase();
+  return ["text", "number", "search", "url", "tel", "password", "email"].includes(t);
+}
+document.addEventListener("focusin", (e) => { if (isTextEntry(e.target)) setHotkeyTyping(true); });
+document.addEventListener("focusout", (e) => { if (isTextEntry(e.target)) setHotkeyTyping(false); });
+window.addEventListener("blur", () => setHotkeyTyping(false));
+
+$("output-toggle").addEventListener("click", async () => {
+  const st = await api("/api/status");
+  await api("/api/output/toggle", { enabled: !st.output.enabled });
+  poll();
+});
+$("output-stop").addEventListener("click", () => api("/api/output/stop", {}));
+$("output-speed").addEventListener("change", (e) => api("/api/output/speed", { speed: parseFloat(e.target.value) }));
+$("output-speed").addEventListener("input", (e) => { $("output-speed-text").textContent = Number(e.target.value).toFixed(1) + "x"; });
+$("output-model").addEventListener("change", (e) => api("/api/output/model", { model: e.target.value }).then(poll));
+$("output-voice").addEventListener("change", (e) => api("/api/output/voice", { voice: e.target.value }).then(poll));
+$("models-refresh").addEventListener("click", () => api("/api/output/refresh_models", {}).then(poll));
+$("osc-toggle").addEventListener("change", (e) => api("/api/osc/toggle", { enabled: e.target.checked }));
+
+async function sendText(clearAfter) {
+  const ta = $("text-input");
+  const res = await api("/api/text/send", { text: ta.value });
+  if (res.ok && clearAfter) {
+    ta.value = "";
+    notifyTyping();
+  }
+  poll();
+  return res;
+}
+function notifyTyping() {
+  const present = $("text-input").value.length > 0;
+  if (present !== lastTypingSent) {
+    lastTypingSent = present;
+    api("/api/osc/typing", { text_present: present });
+  }
+}
+$("text-input").addEventListener("input", () => {
+  notifyTyping();
+  $("text-count").textContent = "文字数: " + $("text-input").value.length;
+});
+$("text-send").addEventListener("click", () => sendText(true));
+$("text-send-keep").addEventListener("click", () => sendText(false));
+$("text-clear").addEventListener("click", () => { $("text-input").value = ""; notifyTyping(); });
+$("text-paste").addEventListener("click", async () => {
+  try {
+    const t = await navigator.clipboard.readText();
+    $("text-input").value = t;
+    notifyTyping();
+  } catch (e) {
+    // clipboard unavailable (permission / non-secure context)
+  }
+});
+$("text-reload").addEventListener("click", () => api("/api/config/reload", {}).then(poll));
+
+// --- test tab wiring ---
+$("test-toggle").addEventListener("click", async () => {
+  const st = await api("/api/status");
+  if (st.input.running || st.input.starting) {
+    await api("/api/input/stop", {});
+  } else {
+    await api("/api/input/start", {});
+  }
+  poll();
+});
+$("test-mode").addEventListener("change", (e) => api("/api/input/mode", { mode: e.target.value }));
+const testPtt = $("test-ptt");
+const testPttOn = (e) => { e.preventDefault(); api("/api/input/ptt", { pressed: true }); };
+const testPttOff = () => api("/api/input/ptt", { pressed: false });
+testPtt.addEventListener("pointerdown", testPttOn);
+testPtt.addEventListener("pointerup", testPttOff);
+testPtt.addEventListener("pointerleave", testPttOff);
+testPtt.addEventListener("pointercancel", testPttOff);
+window.addEventListener("blur", testPttOff);
+$("monitor-toggle").addEventListener("click", async () => {
+  const w = await api("/api/test/waveform");
+  await api("/api/test/monitor", { enabled: !w.monitor });
+  pollWave();
+});
+
+// --- waveforms + latency (test tab) ---
+function sizeWaveCanvases() {
+  const dpr = window.devicePixelRatio || 1;
+  for (const id of ["wave-in", "wave-out"]) {
+    const c = $(id);
+    const r = c.getBoundingClientRect();
+    if (r.width > 0) c.width = Math.max(300, Math.floor(r.width * dpr));
+    c.height = Math.floor(110 * dpr);
+  }
+}
+const WAVE_FALLBACK_WINDOW_SEC = 9.6;
+const WAVE_BLOCK_SEC = 0.04;  // one peak covers ~40 ms of audio
+function waveScale(canvas) {
+  const cw = canvas.clientWidth || 0;
+  return cw > 0 ? canvas.width / cw : (window.devicePixelRatio || 1);
+}
+// Both lanes render the SAME window [now - window_sec, now] taken from
+// the host payload, at the same px-per-second: gridlines land on
+// identical x positions in both lanes, and the conversion delay is
+// visible as a horizontal shift of the output lane behind the input.
+function drawWaveLane(canvas, series, color, marks) {
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width, h = canvas.height;
+  const win = lastWave.window_sec || WAVE_FALLBACK_WINDOW_SEC;
+  const tEnd = lastWave.now;
+  const tStart = tEnd - win;
+  const xFor = (t) => (t - tStart) / win * w;
+  const scale = waveScale(canvas);
+  const labelH = Math.round(13 * scale);
+  const plotH = Math.max(10, h - labelH);
+  const mid = Math.floor(plotH / 2);
+  ctx.clearRect(0, 0, w, h);
+  // shared second gridlines + ruler labels (same x in both lanes)
+  ctx.font = `${Math.round(9 * scale)}px sans-serif`;
+  ctx.textAlign = "center";
+  for (let k = Math.floor(win); k >= 0; k--) {
+    const x = w - (k / win) * w;
+    ctx.strokeStyle = k === 0 ? "#9aa1a9" : "#e2e5e9";
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, plotH);
+    ctx.stroke();
+    ctx.fillStyle = "#6b7280";
+    const lx = Math.min(Math.max(x, 10 * scale), w - 10 * scale);
+    ctx.fillText(k === 0 ? "今" : `-${k}秒`, lx, h - Math.round(3 * scale));
+  }
+  ctx.fillStyle = "#c9ced4";
+  ctx.fillRect(0, mid, w, 1);
+  // peaks: each point is stamped at the end of its ~40 ms block
+  if (series && series.length) {
+    const bw = Math.max(1, (WAVE_BLOCK_SEC / win) * w);
+    ctx.fillStyle = color;
+    for (const pt of series) {
+      const v = Math.max(0.006, Math.min(1, pt[1]));
+      const bh = v * (plotH / 2 - 4);
+      const x2 = xFor(pt[0]);
+      ctx.fillRect(x2 - bw, mid - bh, bw, bh * 2);
+    }
+  }
+  // latency markers from the real host timestamps (latest utterance)
+  if (marks) {
+    const drawV = (t, style, dashed) => {
+      if (t == null || t < tStart || t > tEnd) return;
+      const x = xFor(t);
+      ctx.strokeStyle = style;
+      ctx.setLineDash(dashed ? [4 * scale, 3 * scale] : []);
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    };
+    drawV(marks.ghostT, "rgba(11, 87, 208, 0.35)", true);
+    drawV(marks.mainT, "#0b57d0", false);
+    if (marks.bracket) {
+      const b = marks.bracket;
+      if (b.t1 >= tStart && b.t0 <= tEnd) {
+        const x0 = Math.max(0, xFor(b.t0)), x1 = Math.min(w, xFor(b.t1));
+        const y = Math.round(16 * scale);
+        ctx.strokeStyle = "#0b57d0";
+        ctx.fillStyle = "#0b57d0";
+        ctx.beginPath();
+        ctx.moveTo(x0, y);
+        ctx.lineTo(x1, y);
+        ctx.moveTo(x0, y - 3 * scale);
+        ctx.lineTo(x0, y + 3 * scale);
+        ctx.moveTo(x1, y - 3 * scale);
+        ctx.lineTo(x1, y + 3 * scale);
+        ctx.stroke();
+        ctx.font = `bold ${Math.round(10 * scale)}px sans-serif`;
+        ctx.textAlign = "center";
+        ctx.fillText(b.label, (x0 + x1) / 2, y - Math.round(4 * scale));
+      }
+    }
+  }
+}
+let lastWave = null;
+function drawWaves() {
+  if (!lastWave || lastWave.now == null) return;
+  const hist = lastWave.latency_history || [];
+  const latest = hist.length ? hist[hist.length - 1] : null;
+  const hasMarks = latest && latest.t0 != null && latest.t1 != null;
+  drawWaveLane($("wave-in"), lastWave.input, "#44484d", hasMarks ? {
+    mainT: latest.t0, ghostT: latest.t1, bracket: null,
+  } : null);
+  drawWaveLane($("wave-out"), lastWave.output, "#0b57d0", hasMarks ? {
+    mainT: latest.t1, ghostT: latest.t0,
+    bracket: { t0: latest.t0, t1: latest.t1, label: Math.round(latest.ms) + " ms" },
+  } : null);
+}
+async function pollWave() {
+  try {
+    const w = await api("/api/test/waveform");
+    lastWave = w;
+    drawWaves();
+    $("latency-latest").textContent = w.latency_latest_ms != null ? Math.round(w.latency_latest_ms) : "--";
+    const ul = $("latency-history");
+    ul.innerHTML = "";
+    const items = (w.latency_history || []).slice().reverse();
+    for (const e of items) {
+      const li = document.createElement("li");
+      const ms = document.createElement("span");
+      ms.className = "ms";
+      ms.textContent = Math.round(e.ms) + " ms";
+      const tx = document.createElement("span");
+      tx.className = "tx";
+      tx.textContent = (e.at || "") + "　" + (e.text || "");
+      li.appendChild(ms);
+      li.appendChild(tx);
+      ul.appendChild(li);
+    }
+    const mon = $("monitor-toggle");
+    mon.textContent = w.monitor ? "入力モニター: ON" : "入力モニター: OFF";
+    mon.className = w.monitor ? "toggle-on" : "toggle-off";
+    $("monitor-error").textContent = w.monitor_error ? "モニターエラー: " + w.monitor_error : "";
+  } catch (e) {
+    // connection state is handled by the status poll
+  }
+}
+let waveTimer = null;
+function setWavePolling(on) {
+  if (on && waveTimer === null) {
+    pollWave();
+    waveTimer = setInterval(pollWave, 100);
+  } else if (!on && waveTimer !== null) {
+    clearInterval(waveTimer);
+    waveTimer = null;
+  }
+}
+window.addEventListener("resize", () => {
+  if (currentTab === "test") {
+    sizeWaveCanvases();  // resizing a canvas clears it: redraw from the cache
+    drawWaves();
+  }
+});
+
+// --- advanced tab ---
+let advParams = [];
+async function loadAdvanced() {
+  try {
+    const res = await api("/api/advanced");
+    advParams = res.params || [];
+  } catch (e) {
+    advParams = [];
+  }
+  const wrap = $("adv-list");
+  wrap.innerHTML = "";
+  for (const p of advParams) {
+    const div = document.createElement("div");
+    div.className = "param";
+    const head = document.createElement("div");
+    head.className = "p-head";
+    const label = document.createElement("span");
+    label.className = "p-label";
+    label.textContent = p.label;
+    head.appendChild(label);
+    let control;
+    if (p.kind === "bool") {
+      control = document.createElement("input");
+      control.type = "checkbox";
+      control.checked = !!p.value;
+    } else {
+      control = document.createElement("input");
+      control.type = "number";
+      control.value = p.value;
+      if (p.min !== undefined) control.min = p.min;
+      if (p.max !== undefined) control.max = p.max;
+      control.step = p.step !== undefined ? p.step : (p.kind === "int" ? 1 : 0.05);
+    }
+    control.dataset.pid = p.id;
+    control.setAttribute("aria-label", p.label);
+    head.appendChild(control);
+    const rec = document.createElement("span");
+    rec.className = "p-rec";
+    let recText = "推奨: " + (p.kind === "bool" ? (p.recommended ? "ON" : "OFF") : p.recommended);
+    if (p.min !== undefined) recText += "（範囲 " + p.min + "〜" + p.max + "）";
+    rec.textContent = recText;
+    head.appendChild(rec);
+    div.appendChild(head);
+    const help = document.createElement("p");
+    help.className = "p-help";
+    help.textContent = p.help;
+    div.appendChild(help);
+    if (p.note) {
+      const note = document.createElement("p");
+      note.className = "p-note";
+      note.textContent = "※ " + p.note;
+      div.appendChild(note);
+    }
+    wrap.appendChild(div);
+  }
+}
+function collectAdvanced() {
+  const values = {};
+  for (const p of advParams) {
+    const el = document.querySelector("[data-pid='" + p.id + "']");
+    if (!el) continue;
+    if (p.kind === "bool") values[p.id] = el.checked;
+    else if (p.kind === "int") values[p.id] = parseInt(el.value, 10);
+    else values[p.id] = parseFloat(el.value);
+  }
+  return values;
+}
+function advMsg(res) {
+  const msg = $("adv-msg");
+  msg.textContent = res.ok ? "保存して適用しました" : "適用できませんでした: " + res.result;
+  msg.className = "msg " + (res.ok ? "ok" : "ng");
+}
+$("adv-save").addEventListener("click", async () => {
+  const res = await api("/api/advanced/set", { values: collectAdvanced() });
+  advMsg(res);
+  if (res.ok) loadAdvanced();
+});
+$("adv-reset").addEventListener("click", async () => {
+  const res = await api("/api/advanced/reset", {});
+  advMsg(res);
+  if (res.ok) loadAdvanced();
+});
+$("adv-reload").addEventListener("click", loadAdvanced);
+
+// --- tab switching ---
+const TABS = ["main", "test", "advanced"];
+let currentTab = "main";
+function selectTab(name) {
+  if (!TABS.includes(name)) name = "main";
+  currentTab = name;
+  for (const t of TABS) {
+    $("panel-" + t).hidden = t !== name;
+    $("tab-" + t).classList.toggle("active", t === name);
+    $("tab-" + t).setAttribute("aria-selected", t === name ? "true" : "false");
+  }
+  if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
+  setWavePolling(name === "test");
+  if (name === "test") sizeWaveCanvases();
+  if (name === "advanced") loadAdvanced();
+}
+for (const t of TABS) {
+  $("tab-" + t).addEventListener("click", () => selectTab(t));
+}
+window.addEventListener("hashchange", () => selectTab((location.hash || "#main").slice(1)));
+
+loadDevices().then(poll);
+setInterval(poll, 500);
+selectTab((location.hash || "#main").slice(1));
+</script>
+</body>
+</html>
