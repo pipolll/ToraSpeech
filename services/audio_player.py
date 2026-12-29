@@ -5,12 +5,14 @@ import io
 import threading
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from typing import Callable
 
 import numpy as np
 import sounddevice as sd
 import soundfile as sf
 
 from services.audio_backend import AudioBackendManager, get_audio_backend
+from services.audio_input import resolve_wasapi_extra_settings
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,7 @@ class AudioPlayer:
         post_silence_sec: float = 0.1,
         normalize_audio: bool = True,
         output_gain: float = 1.0,
+        wasapi_auto_convert: bool = True,
         audio_backend: AudioBackendManager | None = None,
     ) -> None:
         self._lock = threading.Lock()
@@ -52,6 +55,13 @@ class AudioPlayer:
         self._post_silence_sec = max(0.0, float(post_silence_sec))
         self._normalize_audio = bool(normalize_audio)
         self._output_gain = max(0.0, float(output_gain))
+        self._wasapi_auto_convert = bool(wasapi_auto_convert)
+
+        # Optional observation hook (used by the Web UI test tab):
+        # called with (block, sample_rate) for each block handed to the
+        # FIRST playback target, just before the block is written to the
+        # stream. Default None = zero behaviour change.
+        self.on_playback_block: Callable[[np.ndarray, int], None] | None = None
 
         self._device_channels_cache: dict[str, int] = {}
         self._active_abort_events: set[threading.Event] = set()
@@ -111,6 +121,16 @@ class AudioPlayer:
         with self._lock:
             self._output_gain = max(0.0, float(value))
 
+    @property
+    def wasapi_auto_convert(self) -> bool:
+        with self._lock:
+            return self._wasapi_auto_convert
+
+    @wasapi_auto_convert.setter
+    def wasapi_auto_convert(self, value: bool) -> None:
+        with self._lock:
+            self._wasapi_auto_convert = bool(value)
+
     def update_settings(
         self,
         *,
@@ -119,6 +139,7 @@ class AudioPlayer:
         post_silence_sec: float | None = None,
         normalize_audio: bool | None = None,
         output_gain: float | None = None,
+        wasapi_auto_convert: bool | None = None,
         clear_cache: bool = True,
     ) -> None:
         with self._lock:
@@ -132,6 +153,8 @@ class AudioPlayer:
                 self._normalize_audio = bool(normalize_audio)
             if output_gain is not None:
                 self._output_gain = max(0.0, float(output_gain))
+            if wasapi_auto_convert is not None:
+                self._wasapi_auto_convert = bool(wasapi_auto_convert)
             if clear_cache:
                 self._device_channels_cache.clear()
 
@@ -208,11 +231,16 @@ class AudioPlayer:
                 else:
                     out = tone.reshape(-1, 1)
 
+                extra_settings = resolve_wasapi_extra_settings(device_spec, "output")
+                stream_kwargs: dict[str, object] = {}
+                if extra_settings is not None:
+                    stream_kwargs["extra_settings"] = extra_settings
                 with sd.OutputStream(
                     samplerate=sample_rate,
                     device=device_spec,
                     channels=channels,
                     dtype="float32",
+                    **stream_kwargs,
                 ) as stream:
                     stream.write(out)
             return None
@@ -241,15 +269,30 @@ class AudioPlayer:
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=True)
 
-    def prepare_audio(self, wav_bytes: bytes) -> tuple[np.ndarray, int]:
+    def prepare_audio(
+        self,
+        wav_bytes: bytes,
+        *,
+        pre_silence_sec: float | None = None,
+        post_silence_sec: float | None = None,
+    ) -> tuple[np.ndarray, int]:
         audio, sample_rate = sf.read(io.BytesIO(wav_bytes), dtype="float32")
         sample_rate_int = int(sample_rate)
 
         with self._lock:
-            pre_silence_sec = self._pre_silence_sec
-            post_silence_sec = self._post_silence_sec
+            configured_pre_silence_sec = self._pre_silence_sec
+            configured_post_silence_sec = self._post_silence_sec
             normalize_audio = self._normalize_audio
             output_gain = self._output_gain
+
+        if pre_silence_sec is None:
+            pre_silence_sec = configured_pre_silence_sec
+        else:
+            pre_silence_sec = max(0.0, float(pre_silence_sec))
+        if post_silence_sec is None:
+            post_silence_sec = configured_post_silence_sec
+        else:
+            post_silence_sec = max(0.0, float(post_silence_sec))
 
         scale = output_gain
         if normalize_audio and audio.size > 0:
@@ -362,17 +405,24 @@ class AudioPlayer:
                 chunk_frames = max(256, int(sample_rate * 0.04))
                 error_lock = threading.Lock()
 
-                def _play(device_name: str, audio_for_device: np.ndarray, channels: int) -> None:
+                def _play(device_name: str, audio_for_device: np.ndarray, channels: int, tap: bool = False) -> None:
                     if abort_event.is_set():
                         return
                     stream: sd.OutputStream | None = None
                     aborted = False
                     try:
+                        extra_settings = resolve_wasapi_extra_settings(
+                            device_name, "output", enabled=self._wasapi_auto_convert
+                        )
+                        stream_kwargs: dict[str, object] = {}
+                        if extra_settings is not None:
+                            stream_kwargs["extra_settings"] = extra_settings
                         stream = sd.OutputStream(
                             samplerate=sample_rate,
                             device=device_name,
                             channels=channels,
                             dtype="float32",
+                            **stream_kwargs,
                         )
                         stream.start()
                         pos = 0
@@ -382,7 +432,15 @@ class AudioPlayer:
                                 aborted = True
                                 break
                             end = min(pos + chunk_frames, total_frames)
-                            stream.write(audio_for_device[pos:end])
+                            block = audio_for_device[pos:end]
+                            if tap:
+                                hook = self.on_playback_block
+                                if hook is not None:
+                                    try:
+                                        hook(block, sample_rate)
+                                    except Exception:  # noqa: BLE001 - a tap must never break playback
+                                        pass
+                            stream.write(block)
                             pos = end
                         if abort_event.is_set():
                             aborted = True
@@ -409,13 +467,13 @@ class AudioPlayer:
 
                 if len(playback_targets) == 1:
                     device_name, audio_for_device, channels = playback_targets[0]
-                    _play(device_name, audio_for_device, channels)
+                    _play(device_name, audio_for_device, channels, tap=True)
                     return errors
 
                 executor = self._get_executor(len(playback_targets))
                 futures = [
-                    executor.submit(_play, device_name, audio_for_device, channels)
-                    for device_name, audio_for_device, channels in playback_targets
+                    executor.submit(_play, device_name, audio_for_device, channels, idx == 0)
+                    for idx, (device_name, audio_for_device, channels) in enumerate(playback_targets)
                 ]
                 for future in futures:
                     future.result()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 import threading
@@ -40,6 +41,9 @@ class ChibiASREngine:
         model_dir: str | Path = "models/chibi-asr",
         *,
         device: str = "cpu",
+        beam_size: int | None = None,
+        torch_threads: int | None = None,
+        kv_cache_decode: bool = False,
         loader: Callable[[Path, str], Any] | None = None,
     ) -> None:
         self._state_lock = threading.Lock()
@@ -48,6 +52,11 @@ class ChibiASREngine:
 
         self._model_dir = resolve_app_path(model_dir)
         self._device = str(device or "cpu").strip() or "cpu"
+        self._beam_size = int(beam_size) if beam_size else None
+        self._torch_threads = int(torch_threads) if torch_threads else None
+        self._kv_cache_decode = bool(kv_cache_decode)
+        self._kv_fallback_count = 0
+        self._kv_last_fallback_error: str | None = None
         self._recognizer: Any = None
         self._loaded_model_dir: Path | None = None
         self._sample_rate = 16000
@@ -77,6 +86,68 @@ class ChibiASREngine:
         normalized = str(value or "cpu").strip() or "cpu"
         with self._state_lock:
             self._device = normalized
+
+    @property
+    def beam_size(self) -> int | None:
+        with self._state_lock:
+            return self._beam_size
+
+    @beam_size.setter
+    def beam_size(self, value: int | None) -> None:
+        with self._state_lock:
+            self._beam_size = int(value) if value else None
+            rec = self._recognizer
+        if rec is not None:
+            self._apply_runtime_settings(rec)
+
+    @property
+    def torch_threads(self) -> int | None:
+        with self._state_lock:
+            return self._torch_threads
+
+    @torch_threads.setter
+    def torch_threads(self, value: int | None) -> None:
+        with self._state_lock:
+            self._torch_threads = int(value) if value else None
+            rec = self._recognizer
+        if rec is not None:
+            self._apply_runtime_settings(rec)
+
+    @property
+    def kv_cache_decode(self) -> bool:
+        with self._state_lock:
+            return self._kv_cache_decode
+
+    @kv_cache_decode.setter
+    def kv_cache_decode(self, value: bool) -> None:
+        with self._state_lock:
+            self._kv_cache_decode = bool(value)
+
+    @property
+    def kv_fallback_count(self) -> int:
+        with self._state_lock:
+            return self._kv_fallback_count
+
+    @property
+    def kv_last_fallback_error(self) -> str | None:
+        with self._state_lock:
+            return self._kv_last_fallback_error
+
+    def _apply_runtime_settings(self, rec: Any) -> None:
+        """Apply beam_size / torch_threads settings to a loaded recognizer."""
+        if self._torch_threads:
+            import torch
+
+            torch.set_num_threads(int(self._torch_threads))
+            try:
+                torch.set_num_interop_threads(max(1, int(self._torch_threads) // 2))
+            except RuntimeError:
+                pass
+        if self._beam_size:
+            rec.config = dataclasses.replace(
+                rec.config,
+                decoding=dataclasses.replace(rec.config.decoding, beam=int(self._beam_size)),
+            )
 
     @property
     def is_loaded(self) -> bool:
@@ -117,7 +188,9 @@ class ChibiASREngine:
                 model_dir = self._model_dir
                 device = self._device
                 if self._recognizer is not None and self._loaded_model_dir == model_dir:
-                    return self._recognizer
+                    cached = self._recognizer
+                    self._apply_runtime_settings(cached)
+                    return cached
                 self._loading = True
                 self._last_error = None
 
@@ -144,6 +217,7 @@ class ChibiASREngine:
                     self._sample_rate = sr
                     self._load_time_sec = elapsed
                     self._last_error = None
+                self._apply_runtime_settings(rec)
                 return rec
             except Exception as exc:  # noqa: BLE001
                 with self._state_lock:
@@ -152,6 +226,35 @@ class ChibiASREngine:
             finally:
                 with self._state_lock:
                     self._loading = False
+
+    def _decode_locked(self, rec: Any, arr: np.ndarray, target_sr: int) -> ASRResult:
+        """Run one recognition pass. Caller must hold _infer_lock with a loaded recognizer."""
+        audio_sec = float(arr.size) / float(target_sr) if target_sr > 0 else 0.0
+        t0 = time.perf_counter()
+        res = None
+        if self._kv_cache_decode:
+            try:
+                from services.kv_cache_decoder import recognize_cached
+
+                res = recognize_cached(rec, arr)
+            except Exception as exc:  # noqa: BLE001
+                # Any failure in the cached path falls back to the stock
+                # recognizer; the failure is recorded for observability.
+                with self._state_lock:
+                    self._kv_fallback_count += 1
+                    self._kv_last_fallback_error = f"{type(exc).__name__}: {exc}"
+                res = None
+        if res is None:
+            res = rec.recognize(arr)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return ASRResult(
+            text=str(getattr(res, "text", "") or ""),
+            kana=str(getattr(res, "kana", "") or ""),
+            ctc=str(getattr(res, "ctc", "") or ""),
+            frames=int(getattr(res, "frames", 0) or 0),
+            audio_sec=round(audio_sec, 3),
+            elapsed_ms=round(elapsed_ms, 2),
+        )
 
     def recognize(self, samples: np.ndarray, sample_rate: int = 16000) -> ASRResult:
         arr = np.asarray(samples, dtype=np.float32).reshape(-1)
@@ -163,19 +266,34 @@ class ChibiASREngine:
         if sample_rate != target_sr:
             arr = resample_mono_float32(arr, int(sample_rate), target_sr)
 
-        audio_sec = float(arr.size) / float(target_sr) if target_sr > 0 else 0.0
-        t0 = time.perf_counter()
         with self._infer_lock:
-            res = rec.recognize(arr)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        return ASRResult(
-            text=str(getattr(res, "text", "") or ""),
-            kana=str(getattr(res, "kana", "") or ""),
-            ctc=str(getattr(res, "ctc", "") or ""),
-            frames=int(getattr(res, "frames", 0) or 0),
-            audio_sec=round(audio_sec, 3),
-            elapsed_ms=round(elapsed_ms, 2),
-        )
+            return self._decode_locked(rec, arr, target_sr)
+
+    def recognize_if_idle(self, samples: np.ndarray, sample_rate: int = 16000) -> ASRResult | None:
+        """Speculative-path recognition: decode only if the inference lock is free.
+
+        Returns None without ever blocking when the recognizer is not loaded yet
+        or another inference is in progress, so a speculative decode can never
+        queue behind -- or delay -- a final decode at start time.
+        """
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
+            return None
+        if not self.is_loaded:
+            return None
+        if not self._infer_lock.acquire(blocking=False):
+            return None
+        try:
+            with self._state_lock:
+                rec = self._recognizer
+            if rec is None:
+                return None
+            target_sr = self._sample_rate
+            if sample_rate != target_sr:
+                arr = resample_mono_float32(arr, int(sample_rate), target_sr)
+            return self._decode_locked(rec, arr, target_sr)
+        finally:
+            self._infer_lock.release()
 
     def stream(self, samples: np.ndarray, sample_rate: int = 16000) -> ASRStreamResult:
         arr = np.asarray(samples, dtype=np.float32).reshape(-1)

@@ -83,6 +83,37 @@ def resolve_input_device_index(device_name: str) -> int | None:
         return None
 
 
+def resolve_wasapi_extra_settings(
+    device: str | int | None,
+    kind: str,
+    *,
+    enabled: bool = True,
+) -> sd.WasapiSettings | None:
+    """Return WasapiSettings(auto_convert=True) when the device is a WASAPI endpoint.
+
+    WASAPI shared mode refuses sample rates that differ from the endpoint's
+    shared format (e.g. the app's 24000 Hz TTS output into a 48000 Hz cable
+    endpoint fails with -9997). auto_convert lets PortAudio convert inside
+    the shared engine, so the stream opens without changing any Windows
+    setting. Non-WASAPI host APIs (MME / DirectSound / WDM-KS) return None
+    and behave exactly as before.
+    """
+    if not enabled or device is None or device == "":
+        return None
+    try:
+        info = sd.query_devices(device, kind)
+        hostapi_idx = int(info.get("hostapi", -1))
+        hostapis = sd.query_hostapis()
+        if not (0 <= hostapi_idx < len(hostapis)):
+            return None
+        hostapi_name = str(hostapis[hostapi_idx].get("name", ""))
+    except Exception:  # noqa: BLE001
+        return None
+    if "WASAPI" in hostapi_name:
+        return sd.WasapiSettings(auto_convert=True)
+    return None
+
+
 def resample_mono_float32(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
     arr = np.asarray(samples, dtype=np.float32)
     if arr.ndim > 1:
@@ -114,6 +145,7 @@ class VADConfig:
     stream_interval_sec: float = 0.64
     vad_engine: str = "rms"
     silero_threshold: float = 0.5
+    speculative_silence_sec: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -124,6 +156,7 @@ class SegmenterEvent:
     speech_ended: bool = False
     partial_audio: np.ndarray | None = None
     finalized_audio: np.ndarray | None = None
+    speculative_audio: np.ndarray | None = None
 
 
 class UtteranceSegmenter:
@@ -149,6 +182,7 @@ class UtteranceSegmenter:
         self._since_last_stream_samples = 0
         self._speaking = False
         self._ptt_active = False
+        self._spec_fired_run = False
 
     @property
     def config(self) -> VADConfig:
@@ -189,6 +223,7 @@ class UtteranceSegmenter:
         self._since_last_stream_samples = 0
         self._speaking = False
         self._ptt_active = False
+        self._spec_fired_run = False
 
     def _trim_pre_roll(self) -> None:
         max_pre = max(0, int(round(self._config.pre_roll_sec * self._config.sample_rate)))
@@ -213,6 +248,7 @@ class UtteranceSegmenter:
             self._speech_samples = 0
             self._silence_samples = 0
             self._since_last_stream_samples = 0
+            self._spec_fired_run = False
             return None
 
         sr = max(1, int(self._config.sample_rate))
@@ -232,6 +268,7 @@ class UtteranceSegmenter:
         self._silence_samples = 0
         self._since_last_stream_samples = 0
         self._speaking = False
+        self._spec_fired_run = False
         if not keep_pre_roll:
             self._pre_roll.clear()
             self._pre_roll_samples = 0
@@ -357,6 +394,7 @@ class UtteranceSegmenter:
                 self._speech_samples = arr.size
                 self._silence_samples = 0
                 self._since_last_stream_samples = arr.size
+                self._spec_fired_run = False
                 return SegmenterEvent(rms=rms, is_speaking=True, speech_started=True)
 
             self._push_pre_roll(arr)
@@ -370,6 +408,7 @@ class UtteranceSegmenter:
         if is_voice:
             self._speech_samples += arr.size
             self._silence_samples = 0
+            self._spec_fired_run = False
         else:
             self._silence_samples += arr.size
 
@@ -389,6 +428,18 @@ class UtteranceSegmenter:
                 finalized_audio=finalized,
             )
 
+        speculative = None
+        spec_sec = float(self._config.speculative_silence_sec)
+        if (
+            spec_sec > 0.0
+            and not self._spec_fired_run
+            and self._silence_samples >= max(1, int(round(spec_sec * sr)))
+            and self._active_chunks
+        ):
+            # One snapshot per silence run; a voice chunk re-arms the trigger.
+            self._spec_fired_run = True
+            speculative = np.concatenate(self._active_chunks).astype(np.float32, copy=False)
+
         partial = None
         if self._since_last_stream_samples >= stream_step:
             self._since_last_stream_samples = 0
@@ -399,6 +450,7 @@ class UtteranceSegmenter:
             is_speaking=True,
             speech_started=speech_started,
             partial_audio=partial,
+            speculative_audio=speculative,
         )
 
 
@@ -413,8 +465,10 @@ class MicrophoneCapture:
         block_duration_sec: float = 0.04,
         on_chunk: Callable[[np.ndarray], None],
         on_error: Callable[[str], None] | None = None,
+        wasapi_auto_convert: bool = True,
     ) -> None:
         self._device = device if device != "" else None
+        self._wasapi_auto_convert = bool(wasapi_auto_convert)
         self._target_sr = int(target_sample_rate)
         self._block_duration_sec = max(0.01, float(block_duration_sec))
         self._on_chunk = on_chunk
@@ -471,10 +525,16 @@ class MicrophoneCapture:
             if fallback not in candidates:
                 candidates.append(fallback)
 
+        extra_settings = resolve_wasapi_extra_settings(
+            self._device, "input", enabled=self._wasapi_auto_convert
+        )
         last_exc: Exception | None = None
         for sr in candidates:
             blocksize = max(128, int(round(sr * self._block_duration_sec)))
             try:
+                stream_kwargs: dict[str, object] = {}
+                if extra_settings is not None:
+                    stream_kwargs["extra_settings"] = extra_settings
                 stream = sd.InputStream(
                     samplerate=sr,
                     blocksize=blocksize,
@@ -482,6 +542,7 @@ class MicrophoneCapture:
                     channels=1,
                     dtype="float32",
                     callback=self._audio_callback,
+                    **stream_kwargs,
                 )
                 return stream, sr
             except Exception as exc:  # noqa: BLE001

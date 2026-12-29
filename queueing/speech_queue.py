@@ -5,7 +5,7 @@ import threading
 from dataclasses import dataclass
 from typing import Callable
 
-from services.tts_service import PreparedSpeech, TTSService
+from services.tts_service import PreparedChunk, PreparedSpeech, TTSService
 
 
 @dataclass
@@ -29,6 +29,13 @@ class _PreparedQueueItem:
     generation: int
     prepared: PreparedSpeech | None = None
     error: str | None = None
+    chunk_index: int = 0
+    chunk_count: int = 1
+    # True only for the first prepared item of a job. The pending (queue)
+    # count is per job, so the play loop decrements it only when the item
+    # carrying this flag is dequeued — chunk items of the same job do not
+    # change the displayed queue size.
+    is_job_start: bool = True
 
 
 class SpeechQueueWorker:
@@ -196,6 +203,27 @@ class SpeechQueueWorker:
                 continue
         return False
 
+    def _iter_prepared_chunks(self, job: SpeechJob):
+        """Yield PreparedChunk items for *job* via the TTS service.
+
+        Falls back to a single whole-text prepare for service doubles that
+        do not implement iter_prepared_chunks (e.g. test stubs).
+        """
+        iter_chunks = getattr(self.tts_service, "iter_prepared_chunks", None)
+        if iter_chunks is not None:
+            yield from iter_chunks(
+                job.text,
+                tts_enabled=job.tts_enabled,
+                options=job.tts_options,
+            )
+            return
+        prepared = self.tts_service.prepare_speech(
+            job.text,
+            tts_enabled=job.tts_enabled,
+            options=job.tts_options,
+        )
+        yield PreparedChunk(prepared=prepared, chunk_index=0, chunk_count=1)
+
     def _synth_loop(self) -> None:
         while not self._stop_event.is_set():
             queued = self._input_queue.get()
@@ -203,6 +231,8 @@ class SpeechQueueWorker:
                 self._input_queue.task_done()
                 break
 
+            produced = 0
+            stop_requested = False
             try:
                 if self._stop_event.is_set() or not self._is_current_generation(queued.generation):
                     continue
@@ -210,29 +240,54 @@ class SpeechQueueWorker:
                 if queued.job.tts_enabled:
                     self._update_status(synth_active=True)
 
-                prepared = self.tts_service.prepare_speech(
-                    queued.job.text,
-                    tts_enabled=queued.job.tts_enabled,
-                    options=queued.job.tts_options,
-                )
-                item = _PreparedQueueItem(
-                    job=queued.job,
-                    generation=queued.generation,
-                    prepared=prepared,
-                )
+                # Chunks of one job are produced (and queued) one by one so
+                # the play loop can start chunk 1 while later chunks are
+                # still synthesizing. All chunk items share the job's
+                # generation, so cancel_all()/stop() — which bump the
+                # generation and drain the queues — drop every unplayed
+                # chunk, and the generation checks below stop the synth
+                # loop from producing further chunks of a cancelled job.
+                for chunk in self._iter_prepared_chunks(queued.job):
+                    if self._stop_event.is_set() or not self._is_current_generation(queued.generation):
+                        stop_requested = self._stop_event.is_set()
+                        break
+                    item = _PreparedQueueItem(
+                        job=queued.job,
+                        generation=queued.generation,
+                        prepared=chunk.prepared,
+                        chunk_index=chunk.chunk_index,
+                        chunk_count=chunk.chunk_count,
+                        is_job_start=(produced == 0),
+                    )
+                    produced += 1
+                    if not self._put_prepared(item):
+                        stop_requested = True
+                        break
+
+                if produced == 0 and not stop_requested and self._is_current_generation(queued.generation):
+                    item = _PreparedQueueItem(
+                        job=queued.job,
+                        generation=queued.generation,
+                        error="no prepared speech produced",
+                        is_job_start=True,
+                    )
+                    if not self._put_prepared(item):
+                        stop_requested = True
             except Exception as exc:  # noqa: BLE001
                 item = _PreparedQueueItem(
                     job=queued.job,
                     generation=queued.generation,
                     error=str(exc),
+                    is_job_start=(produced == 0),
                 )
+                if self._is_current_generation(queued.generation):
+                    if not self._put_prepared(item):
+                        stop_requested = True
             finally:
                 self._update_status(synth_active=False)
                 self._input_queue.task_done()
 
-            if not self._is_current_generation(queued.generation):
-                continue
-            if not self._put_prepared(item):
+            if stop_requested:
                 break
 
         try:
@@ -249,7 +304,10 @@ class SpeechQueueWorker:
 
             with self._state_lock:
                 is_current = item.generation == self._generation
-                if is_current:
+                # The pending count is per job, not per item: only the
+                # first chunk item of a job decrements it (see
+                # _PreparedQueueItem.is_job_start).
+                if is_current and item.is_job_start:
                     self._pending_count = max(0, self._pending_count - 1)
                 pending = self._pending_count
 
@@ -268,7 +326,9 @@ class SpeechQueueWorker:
                 result = self.tts_service.play_prepared(
                     item.job.text,
                     item.prepared,
-                    send_osc=item.job.send_osc,
+                    # The chatbox message is sent once per job, with its
+                    # first chunk — not once per chunk.
+                    send_osc=item.job.send_osc and item.chunk_index == 0,
                     tts_enabled=item.job.tts_enabled,
                     display_text=item.job.display_text,
                 )

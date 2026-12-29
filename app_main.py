@@ -74,6 +74,7 @@ def build_tts_service(config: dict) -> TTSService:
         post_silence_sec=float(audio_cfg.get("post_silence_sec", 0.1)),
         normalize_audio=bool(audio_cfg.get("normalize_audio", True)),
         output_gain=float(audio_cfg.get("output_gain", 1.0)),
+        wasapi_auto_convert=bool(audio_cfg.get("wasapi_auto_convert", True)),
     )
     osc_service = OSCService(config.get("osc", {}))
     return TTSService(
@@ -108,13 +109,54 @@ def run_self_test(config: dict, report_path: str | Path) -> int:
         asr_engine = ChibiASREngine(
             model_dir=str(asr_cfg.get("model_dir") or "models/chibi-asr"),
             device=str(asr_cfg.get("device") or "cpu"),
+            beam_size=int(asr_cfg.get("beam_size", 4)),
+            torch_threads=int(asr_cfg.get("torch_threads", 0)) or None,
+            kv_cache_decode=bool(asr_cfg.get("kv_cache_decode", False)),
         )
         t1 = time.perf_counter()
         res = asr_engine.recognize(samples, sample_rate=int(sr))
         report["asr_elapsed_ms"] = round((time.perf_counter() - t1) * 1000.0, 1)
         report["asr_text"] = res.text
         report["asr_kana"] = res.kana
-        report["ok"] = bool(len(wav) > 1000 and res.text)
+
+        # Chunked-synthesis wiring: the chunk plan TTSService derives from
+        # this config must follow the rule (single whole-text chunk unless
+        # tts.chunked_synthesis is on and the text reaches
+        # tts.chunk_min_chars, in which case the punctuation split applies).
+        from services.tts_service import split_speech_text
+
+        chunk_service = build_tts_service(config)
+        try:
+            long_text = (
+                "名探偵シトラがお届けする今日の調査報告です。"
+                "昨日の夜、港の倉庫で見つかった不思議な足跡の正体を追って、"
+                "私たちは朝から聞き込みを続けていました。"
+            )
+            long_plan = chunk_service.plan_speech_chunks(long_text)
+            short_plan = chunk_service.plan_speech_chunks("こんにちは。")
+            tts_cfg = config.get("tts", {})
+            if not isinstance(tts_cfg, dict):
+                tts_cfg = {}
+            chunk_enabled = bool(tts_cfg.get("chunked_synthesis", True))
+            try:
+                chunk_min_chars = int(tts_cfg.get("chunk_min_chars", 40))
+            except (TypeError, ValueError):
+                chunk_min_chars = 40
+            if chunk_enabled and len(long_text) >= chunk_min_chars:
+                expected_long_count = len(split_speech_text(long_text))
+            else:
+                expected_long_count = 1
+            report["tts_chunked_synthesis"] = chunk_enabled
+            report["tts_chunk_min_chars"] = chunk_min_chars
+            report["tts_chunk_plan_long"] = long_plan
+            report["tts_chunk_plan_short"] = short_plan
+            report["tts_chunk_plan_ok"] = bool(
+                len(long_plan) == expected_long_count and len(short_plan) == 1
+            )
+        finally:
+            chunk_service.close()
+
+        report["ok"] = bool(len(wav) > 1000 and res.text and report["tts_chunk_plan_ok"])
         tts_engine.close()
         asr_engine.close()
     except Exception as exc:  # noqa: BLE001

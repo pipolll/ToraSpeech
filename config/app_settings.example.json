@@ -12,7 +12,9 @@
     "text_limit": 100,
     "cache_enabled": true,
     "cache_max_entries": 32,
-    "warmup_on_connect": true
+    "warmup_on_connect": true,
+    "chunked_synthesis": true,
+    "chunk_min_chars": 40
   },
   "asr": {
     "enabled": true,
@@ -39,14 +41,21 @@
     "hard_max_utterance_sec": 15.0,
     "stream_interval_sec": 0.64,
     "silero_threshold": 0.5,
-    "min_chars": 1
+    "min_chars": 1,
+    "beam_size": 4,
+    "torch_threads": 0,
+    "speculative_decode": false,
+    "speculative_silence_sec": 0.12,
+    "kv_cache_decode": false,
+    "wasapi_auto_convert": true
   },
   "audio": {
     "device_names": [],
     "pre_silence_sec": 0.1,
     "post_silence_sec": 0.1,
     "normalize_audio": true,
-    "output_gain": 1.0
+    "output_gain": 1.0,
+    "wasapi_auto_convert": true
   },
   "osc": {
     "enabled_by_default": true,
@@ -58,9 +67,16 @@
   },
   "ui": {
     "window_title": "ToraSpeech",
+    "plain_theme": true,
+    "voice_first_layout": true,
     "max_fixed_phrases": 8,
     "fixed_button_label_max_chars": 16
   },
+    "webui": {
+        "enabled": true,
+        "host": "127.0.0.1",
+        "port": 8765
+    },
   "vr_overlay": {
     "enabled": false,
     "auto_launch": true,
