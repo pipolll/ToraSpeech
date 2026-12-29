@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+from collections import deque
 from dataclasses import dataclass
 import queue
 import re
@@ -183,6 +184,12 @@ class VoiceChangerSettings:
     stream_interval_sec: float = 0.64
     silero_threshold: float = 0.5
     min_chars: int = 1
+    beam_size: int = 4  # chibi-asr decoder beam width (stock: 4)
+    torch_threads: int = 0  # torch CPU threads for ASR (0 = leave runtime default)
+    speculative_decode: bool = False  # VAD(auto) mode: start decoding at a short silence point
+    speculative_silence_sec: float = 0.12  # trailing silence that triggers a speculative decode
+    kv_cache_decode: bool = False  # beam search with KV cache (identical outputs, faster decode)
+    wasapi_auto_convert: bool = True  # WASAPI input endpoints: let PortAudio convert sample rates in shared mode
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> VoiceChangerSettings:
@@ -226,6 +233,12 @@ class VoiceChangerSettings:
             stream_interval_sec=max(0.2, float(asr.get("stream_interval_sec", 0.64))),
             silero_threshold=float(asr.get("silero_threshold", 0.5)),
             min_chars=max(1, int(asr.get("min_chars", 1))),
+            beam_size=max(1, int(asr.get("beam_size", 4))),
+            torch_threads=max(0, int(asr.get("torch_threads", 0))),
+            speculative_decode=bool(asr.get("speculative_decode", False)),
+            speculative_silence_sec=min(1.0, max(0.05, float(asr.get("speculative_silence_sec", 0.12)))),
+            kv_cache_decode=bool(asr.get("kv_cache_decode", False)),
+            wasapi_auto_convert=bool(asr.get("wasapi_auto_convert", True)),
         )
 
     def to_vad_config(self) -> VADConfig:
@@ -242,6 +255,11 @@ class VoiceChangerSettings:
             stream_interval_sec=self.stream_interval_sec,
             vad_engine=self.vad_engine,
             silero_threshold=self.silero_threshold,
+            speculative_silence_sec=(
+                self.speculative_silence_sec
+                if (self.speculative_decode and self.mode == "auto")
+                else 0.0
+            ),
         )
 
 
@@ -261,6 +279,8 @@ class VoiceChangerService:
         on_state: Callable[[str], None] | None = None,
         on_ptt_active: Callable[[bool], None] | None = None,
         on_log: Callable[[str], None] | None = None,
+        on_input_chunk: Callable[[np.ndarray], None] | None = None,
+        on_utterance_finalized: Callable[[], None] | None = None,
         on_capture_lost: Callable[[str], None] | None = None,
         hotkey_checker: Callable[[int], bool] | None = None,
         audio_backend: AudioBackendManager | None = None,
@@ -271,6 +291,9 @@ class VoiceChangerService:
         self.asr_engine = asr_engine or ChibiASREngine(
             model_dir=settings.model_dir,
             device=settings.device,
+            beam_size=settings.beam_size,
+            torch_threads=settings.torch_threads or None,
+            kv_cache_decode=settings.kv_cache_decode,
         )
         self._on_level = on_level
         self._on_partial = on_partial
@@ -280,6 +303,10 @@ class VoiceChangerService:
         self._on_state = on_state
         self._on_ptt_active = on_ptt_active
         self._on_log = on_log
+        # Optional observation taps (used by the Web UI test tab). Both
+        # default to None; when unset, capture/finalize behave as before.
+        self._on_input_chunk = on_input_chunk
+        self._on_utterance_finalized = on_utterance_finalized
         self._on_capture_lost = on_capture_lost
         self._hotkey_checker = hotkey_checker or _is_vk_pressed_windows
 
@@ -306,6 +333,16 @@ class VoiceChangerService:
 
         self._final_queue: queue.Queue[tuple[int, np.ndarray] | None] = queue.Queue()
         self._final_thread: threading.Thread | None = None
+
+        self._spec_cond = threading.Condition()
+        self._spec_item: tuple[int, int, np.ndarray] | None = None
+        self._spec_inflight: tuple[int, int, np.ndarray] | None = None
+        self._spec_result: tuple[int, int, np.ndarray, ASRResult] | None = None
+        self._spec_seq = 0
+        self._spec_thread: threading.Thread | None = None
+        self._utt_epoch_by_final: dict[int, int] = {}
+        # Bounded in-memory instrumentation for the speculative path.
+        self.spec_events: deque = deque(maxlen=200)
 
         self._ptt_thread: threading.Thread | None = None
         self._refresh_hook_token: int | None = self._audio_backend.register_pause_resume(
@@ -350,6 +387,13 @@ class VoiceChangerService:
         if self._on_speech_activity is not None:
             self._on_speech_activity(active)
 
+    def _record_spec_event(self, kind: str, epoch: int, detail: str = "") -> None:
+        self.spec_events.append(
+            {"kind": kind, "epoch": int(epoch), "detail": detail, "t": time.monotonic()}
+        )
+        if kind in ("spec_adopted", "spec_discarded_mismatch", "spec_skipped_busy", "spec_wait_timeout"):
+            self._emit_log(f"[spec] {kind} epoch={epoch} {detail}".strip())
+
     def ensure_model_loaded(self) -> None:
         self.asr_engine.ensure_loaded()
 
@@ -379,10 +423,16 @@ class VoiceChangerService:
         was_running = self.is_running
         device_changed = False
         with self._lock:
-            device_changed = new_settings.input_device != self._settings.input_device
+            device_changed = (
+                new_settings.input_device != self._settings.input_device
+                or new_settings.wasapi_auto_convert != self._settings.wasapi_auto_convert
+            )
             self._settings = new_settings
             self.asr_engine.model_dir = new_settings.model_dir
             self.asr_engine.device = new_settings.device
+            self.asr_engine.beam_size = new_settings.beam_size
+            self.asr_engine.torch_threads = new_settings.torch_threads or None
+            self.asr_engine.kv_cache_decode = new_settings.kv_cache_decode
             prob_fn = self._resolve_speech_prob_fn(new_settings)
             self._segmenter.update_config(
                 new_settings.to_vad_config(),
@@ -402,6 +452,10 @@ class VoiceChangerService:
                 return
             self._stop_event.clear()
             self._segmenter.reset()
+            with self._spec_cond:
+                self._spec_item = None
+                self._spec_result = None
+                self._spec_cond.notify_all()
             self._manual_ptt_pressed = False
             self._hotkey_ptt_pressed = False
             self._ui_hotkey_ptt_pressed = False
@@ -412,6 +466,7 @@ class VoiceChangerService:
                 device=device,
                 target_sample_rate=16000,
                 block_duration_sec=0.04,
+                wasapi_auto_convert=self._settings.wasapi_auto_convert,
                 on_chunk=self._on_audio_chunk,
                 on_error=lambda msg: self._emit_log(f"マイク入力エラー: {msg}"),
             )
@@ -429,6 +484,11 @@ class VoiceChangerService:
                 name="asr-final-worker",
                 daemon=True,
             )
+            self._spec_thread = threading.Thread(
+                target=self._spec_worker_loop,
+                name="asr-spec-worker",
+                daemon=True,
+            )
             self._ptt_thread = threading.Thread(
                 target=self._ptt_poll_loop,
                 name="asr-ptt-monitor",
@@ -436,6 +496,7 @@ class VoiceChangerService:
             )
             self._stream_thread.start()
             self._final_thread.start()
+            self._spec_thread.start()
             self._ptt_thread.start()
 
         self._emit_state("待機中")
@@ -452,10 +513,13 @@ class VoiceChangerService:
             stream_thread = self._stream_thread
             final_thread = self._final_thread
             ptt_thread = self._ptt_thread
+            spec_thread = self._spec_thread
             self._stream_thread = None
             self._final_thread = None
             self._ptt_thread = None
+            self._spec_thread = None
             self._segmenter.reset()
+            self._utt_epoch_by_final.clear()
 
         if capture is not None:
             capture.stop()
@@ -464,10 +528,15 @@ class VoiceChangerService:
             self._latest_stream_item = None
             self._stream_cond.notify_all()
 
+        with self._spec_cond:
+            self._spec_item = None
+            self._spec_result = None
+            self._spec_cond.notify_all()
+
         self._drain_final_queue()
         self._final_queue.put(None)
 
-        for th in (ptt_thread, stream_thread, final_thread):
+        for th in (ptt_thread, stream_thread, final_thread, spec_thread):
             if th is not None and th is not threading.current_thread():
                 th.join(timeout=1.5)
 
@@ -606,6 +675,11 @@ class VoiceChangerService:
             else:
                 processed = chunk
             event = self._segmenter.feed(processed, gated=gated)
+        if self._on_input_chunk is not None:
+            try:
+                self._on_input_chunk(processed)
+            except Exception:  # noqa: BLE001 - a tap must never break capture
+                pass
         self._handle_segmenter_event(event)
 
     def _handle_segmenter_event(self, event: SegmenterEvent) -> None:
@@ -616,6 +690,10 @@ class VoiceChangerService:
             with self._lock:
                 self._utterance_epoch += 1
                 send_typing = self._settings.send_osc_typing
+            with self._spec_cond:
+                # A stored speculation belongs to the previous utterance.
+                self._spec_result = None
+                self._spec_cond.notify_all()
             self._emit_state("録音中")
             if send_typing:
                 self._emit_speech_activity(True)
@@ -629,13 +707,36 @@ class VoiceChangerService:
                     self._latest_stream_item = (epoch, event.partial_audio)
                     self._stream_cond.notify()
 
+        if event.speculative_audio is not None:
+            with self._lock:
+                spec_enabled = (
+                    self._settings.speculative_decode and self._settings.mode == "auto"
+                )
+                epoch = self._utterance_epoch
+            if spec_enabled:
+                with self._spec_cond:
+                    self._spec_seq += 1
+                    self._spec_item = (epoch, self._spec_seq, event.speculative_audio)
+                    self._spec_cond.notify()
+                self._record_spec_event(
+                    "spec_snapshot", epoch,
+                    f"audio_sec={event.speculative_audio.size / 16000:.2f}",
+                )
+
         if event.speech_ended:
             with self._lock:
+                utt_epoch = self._utterance_epoch
                 self._utterance_epoch += 1
                 epoch = self._utterance_epoch
+                self._utt_epoch_by_final[epoch] = utt_epoch
             with self._stream_cond:
                 self._latest_stream_item = None
             if event.finalized_audio is not None and event.finalized_audio.size > 0:
+                if self._on_utterance_finalized is not None:
+                    try:
+                        self._on_utterance_finalized()
+                    except Exception:  # noqa: BLE001 - a tap must never break finalize
+                        pass
                 self._emit_state("認識中")
                 self._final_queue.put((epoch, event.finalized_audio))
             else:
@@ -667,6 +768,128 @@ class VoiceChangerService:
             if still_same and res.ctc:
                 self._emit_partial(res.ctc)
 
+    def _spec_worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            with self._spec_cond:
+                while self._spec_item is None and not self._stop_event.is_set():
+                    self._spec_cond.wait(timeout=0.2)
+                if self._stop_event.is_set():
+                    break
+                item = self._spec_item
+                self._spec_item = None
+                self._spec_inflight = item
+
+            epoch, seq, audio = item
+            with self._lock:
+                running = self._running
+            result: ASRResult | None = None
+            reason = ""
+            if not running:
+                reason = "not_running"
+            else:
+                try:
+                    result = self.asr_engine.recognize_if_idle(audio, sample_rate=16000)
+                except Exception as exc:  # noqa: BLE001
+                    self._emit_log(f"投機デコードエラー: {exc}")
+                    result = None
+                if result is None:
+                    reason = "lock_busy_or_unloaded"
+
+            with self._spec_cond:
+                self._spec_inflight = None
+                if result is not None:
+                    prev = self._spec_result
+                    if prev is None or prev[0] != epoch or prev[1] <= seq:
+                        self._spec_result = (epoch, seq, audio, result)
+                    self._record_spec_event("spec_completed", epoch)
+                else:
+                    kind = "spec_skipped_busy" if reason == "lock_busy_or_unloaded" else "spec_skipped"
+                    self._record_spec_event(kind, epoch, reason)
+                self._spec_cond.notify_all()
+
+    def _spec_snapshot_matches(self, snapshot: np.ndarray, finalized: np.ndarray) -> bool:
+        """Adoption check: finalized audio must be the snapshot followed by pure silence only."""
+        if finalized.size < snapshot.size:
+            return False
+        if snapshot.size and not np.array_equal(finalized[: snapshot.size], snapshot):
+            return False
+        remainder = finalized[snapshot.size:]
+        if remainder.size == 0:
+            return True
+        # Read settings without self._lock: this runs under _spec_cond and the
+        # settings reference is swapped atomically by update_settings.
+        settings = self._settings
+        stop_th = max(
+            0.0002,
+            min(settings.vad_start_threshold, settings.vad_stop_threshold),
+        )
+        # Per-chunk check, mirroring the segmenter's own silence
+        # classification: every 40 ms block of the remainder must stay at or
+        # below the stop threshold. A whole-remainder average would let
+        # quiet-but-audible speech hide under trailing digital silence.
+        block = 640
+        rem64 = remainder.astype(np.float64)
+        for start in range(0, rem64.size, block):
+            part = rem64[start:start + block]
+            if float(np.sqrt(np.mean(part * part))) > stop_th:
+                return False
+        return True
+
+    def _await_speculative_result(
+        self, utt_epoch: int, finalized_audio: np.ndarray
+    ) -> ASRResult | None:
+        deadline = time.monotonic() + 2.5
+        while True:
+            with self._spec_cond:
+                res = self._spec_result
+                if res is not None and res[0] != utt_epoch:
+                    self._spec_result = None  # stale result from a previous utterance
+                    res = None
+                # Latest-only adoption (phase-6 condition 2): a stored
+                # result must never be adopted while a NEWER snapshot of this
+                # same utterance is queued or in flight -- the newer snapshot
+                # supersedes it, so wait for the newer decode instead.
+                newer_pending = False
+                if res is not None:
+                    for pending_item in (self._spec_inflight, self._spec_item):
+                        if (
+                            pending_item is not None
+                            and pending_item[0] == utt_epoch
+                            and pending_item[1] > res[1]
+                        ):
+                            newer_pending = True
+                if res is not None and not newer_pending:
+                    self._spec_result = None
+                    snapshot, result = res[2], res[3]
+                    if self._spec_snapshot_matches(snapshot, finalized_audio):
+                        self._record_spec_event("spec_adopted", utt_epoch)
+                        return result
+                    self._record_spec_event("spec_discarded_mismatch", utt_epoch)
+                    res = None
+                pending = newer_pending or (
+                    (self._spec_inflight is not None and self._spec_inflight[0] == utt_epoch)
+                    or (self._spec_item is not None and self._spec_item[0] == utt_epoch)
+                )
+                if not pending:
+                    return None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._record_spec_event("spec_wait_timeout", utt_epoch)
+                    return None
+                self._spec_cond.wait(timeout=min(remaining, 0.05))
+
+    def _resolve_final_result(self, epoch: int, audio: np.ndarray) -> ASRResult:
+        with self._lock:
+            spec_enabled = (
+                self._settings.speculative_decode and self._settings.mode == "auto"
+            )
+            utt_epoch = self._utt_epoch_by_final.pop(epoch, epoch)
+        if spec_enabled:
+            adopted = self._await_speculative_result(utt_epoch, audio)
+            if adopted is not None:
+                return adopted
+        return self.asr_engine.recognize(audio, sample_rate=16000)
+
     def _final_worker_loop(self) -> None:
         while not self._stop_event.is_set():
             item = self._final_queue.get()
@@ -675,7 +898,7 @@ class VoiceChangerService:
                 break
             _epoch, audio = item
             try:
-                result = self.asr_engine.recognize(audio, sample_rate=16000)
+                result = self._resolve_final_result(_epoch, audio)
                 self._dispatch_final_result(result)
             except Exception as exc:  # noqa: BLE001
                 self._emit_log(f"chibi-asr 認識エラー: {exc}")
