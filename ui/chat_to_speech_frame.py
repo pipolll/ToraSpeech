@@ -22,6 +22,7 @@ from services.voice_changer import VoiceChangerService, VoiceChangerSettings
 from services.vr_overlay_bridge import VROverlayBridgeServer
 from ui.asr_settings_dialog import ASRSettingsDialog
 from ui.audio_device_dialog import AudioDeviceDialog
+from ui.ui_theme import apply_plain_theme
 
 
 class ChatToSpeechFrame(wx.Frame):
@@ -102,6 +103,7 @@ class ChatToSpeechFrame(wx.Frame):
         self.speech_queue.start()
 
         self._build_ui()
+        apply_plain_theme(self)
         self._load_icon()
         self._setup_accelerators()
 
@@ -121,6 +123,15 @@ class ChatToSpeechFrame(wx.Frame):
         root = wx.BoxSizer(wx.VERTICAL)
 
         self.Bind(wx.EVT_CHAR_HOOK, self.on_char_hook)
+
+        # Sections are constructed below in the original order; only
+        # the order in which they are inserted into the root sizer
+        # changes (see the insertion block at the end of this method).
+        # ui.voice_first_layout (default True) puts the voice-input
+        # section first, matching the voice-changer signal flow.
+        voice_first_layout = bool(
+            self.config.get("ui", {}).get("voice_first_layout", True)
+        )
 
         # =====================================================
         # 1. テキスト送信
@@ -173,7 +184,6 @@ class ChatToSpeechFrame(wx.Frame):
         btn_row.Add(reload_config_button)
         text_box.Add(btn_row, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=6)
 
-        root.Add(text_box, proportion=1, flag=wx.EXPAND | wx.ALL, border=8)
 
         # =====================================================
         # 2. 定型文送信
@@ -193,7 +203,6 @@ class ChatToSpeechFrame(wx.Frame):
             grid.Add(button, flag=wx.EXPAND)
 
         fixed_box.Add(grid, proportion=1, flag=wx.EXPAND | wx.ALL, border=6)
-        root.Add(fixed_box, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=8)
         self.refresh_fixed_phrase_buttons()
         self._refresh_vr_state_cache(broadcast=True)
 
@@ -278,7 +287,6 @@ class ChatToSpeechFrame(wx.Frame):
         self.audio_device_list_sizer = wx.BoxSizer(wx.VERTICAL)
         audio_out_box.Add(self.audio_device_list_sizer, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=6)
 
-        root.Add(audio_out_box, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=8)
         self.refresh_audio_device_checkboxes()
 
         # =====================================================
@@ -314,6 +322,13 @@ class ChatToSpeechFrame(wx.Frame):
         asr_top_row.Add(asr_settings_btn, flag=wx.ALIGN_CENTER_VERTICAL)
         asr_box.Add(asr_top_row, flag=wx.EXPAND | wx.ALL, border=6)
 
+        asr_device_row = wx.BoxSizer(wx.HORIZONTAL)
+        asr_device_row.Add(wx.StaticText(asr_parent, label="入力デバイス:"), flag=wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, border=4)
+        self.asr_input_device_label = wx.StaticText(asr_parent, label="")
+        self.asr_input_device_label.SetToolTip("音声入力設定で選択中の入力デバイス")
+        asr_device_row.Add(self.asr_input_device_label, proportion=1, flag=wx.ALIGN_CENTER_VERTICAL)
+        asr_box.Add(asr_device_row, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=6)
+
         asr_bottom_row = wx.BoxSizer(wx.HORIZONTAL)
         asr_bottom_row.Add(wx.StaticText(asr_parent, label="音量:"), flag=wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, border=4)
         self.asr_level_gauge = wx.Gauge(asr_parent, range=100, size=(84, 14))
@@ -337,7 +352,6 @@ class ChatToSpeechFrame(wx.Frame):
         asr_bottom_row.Add(self.asr_partial_ctrl, proportion=1, flag=wx.EXPAND)
         asr_box.Add(asr_bottom_row, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=6)
 
-        root.Add(asr_box, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=8)
         self._sync_asr_ui_from_settings()
 
         # =====================================================
@@ -377,14 +391,37 @@ class ChatToSpeechFrame(wx.Frame):
         self.status_row.Add(self.asr_status_label, flag=wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, border=16)
         self.status_row.Add(self.playback_label, flag=wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, border=16)
         self.status_row.Add(self.queue_label, flag=wx.ALIGN_CENTER_VERTICAL)
-        root.Add(self.status_row, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=8)
 
         # =====================================================
         # 6. ログ
         # =====================================================
         self.log_area = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY)
         self.log_area.SetMinSize((-1, 80))
-        root.Add(self.log_area, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=8)
+
+        # =====================================================
+        # Section insertion order (construction order above is
+        # unchanged; only the root sizer insertion order switches).
+        # voice_first_layout=True:
+        #   voice input -> voice output -> status -> text
+        #   -> fixed phrases -> log
+        # voice_first_layout=False: original order
+        #   text -> fixed phrases -> voice output -> voice input
+        #   -> status -> log
+        # =====================================================
+        if voice_first_layout:
+            root.Add(asr_box, flag=wx.EXPAND | wx.ALL, border=8)
+            root.Add(audio_out_box, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=8)
+            root.Add(self.status_row, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=8)
+            root.Add(text_box, proportion=1, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=8)
+            root.Add(fixed_box, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=8)
+            root.Add(self.log_area, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=8)
+        else:
+            root.Add(text_box, proportion=1, flag=wx.EXPAND | wx.ALL, border=8)
+            root.Add(fixed_box, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=8)
+            root.Add(audio_out_box, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=8)
+            root.Add(asr_box, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=8)
+            root.Add(self.status_row, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=8)
+            root.Add(self.log_area, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=8)
 
         panel.SetSizer(root)
         self.refresh_model_and_voice_choices()
@@ -874,6 +911,12 @@ class ChatToSpeechFrame(wx.Frame):
         settings = self.voice_changer.settings
         mode_map = {"auto": 0, "ptt": 1, "draft": 2}
         self.asr_mode_choice.SetSelection(mode_map.get(settings.mode, 0))
+        if hasattr(self, "asr_input_device_label"):
+            device_name = settings.input_device or ""
+            self.asr_input_device_label.SetLabel(device_name if device_name else "(既定のマイク)")
+            self.asr_input_device_label.SetToolTip(
+                device_name if device_name else "入力デバイス未指定のため Windows 既定のマイクを使用します"
+            )
         if hasattr(self, "asr_gain_spin"):
             self.asr_gain_spin.SetValue(float(settings.input_gain))
         if hasattr(self, "asr_rms_label"):
