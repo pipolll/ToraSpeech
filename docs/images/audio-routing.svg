@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="560" viewBox="0 0 1600 560" font-family="'Noto Sans CJK JP', 'Noto Sans JP', sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#333333"/>
+    </marker>
+    <marker id="arrowSub" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#666666"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1600" height="560" fill="#ffffff"/>
+
+  <!-- Title -->
+  <text x="40" y="58" font-size="34" font-weight="bold" fill="#111111">音声ルーティング全体図</text>
+
+  <!-- ToraSpeech container -->
+  <rect x="280" y="100" width="800" height="215" rx="14" fill="#f4f8fe" stroke="#0b57d0" stroke-width="2.5" stroke-dasharray="9 6"/>
+  <text x="302" y="140" font-size="24" font-weight="bold" fill="#0b57d0">ToraSpeech</text>
+
+  <!-- Mic box -->
+  <rect x="30" y="150" width="215" height="120" rx="10" fill="#ffffff" stroke="#333333" stroke-width="2.5"/>
+  <text x="137" y="203" font-size="27" font-weight="bold" fill="#111111" text-anchor="middle">あなたのマイク</text>
+  <text x="137" y="240" font-size="21" fill="#444444" text-anchor="middle">実マイク</text>
+
+  <!-- Input box -->
+  <rect x="305" y="160" width="165" height="120" rx="10" fill="#ffffff" stroke="#333333" stroke-width="2.5"/>
+  <text x="387" y="213" font-size="25" font-weight="bold" fill="#111111" text-anchor="middle">入力デバイス</text>
+  <text x="387" y="248" font-size="20" fill="#444444" text-anchor="middle">実マイクを選択</text>
+
+  <!-- ASR box -->
+  <rect x="500" y="160" width="140" height="120" rx="10" fill="#ffffff" stroke="#0b57d0" stroke-width="2.5"/>
+  <text x="570" y="232" font-size="27" font-weight="bold" fill="#111111" text-anchor="middle">音声認識</text>
+
+  <!-- Conversion box -->
+  <rect x="670" y="160" width="140" height="120" rx="10" fill="#ffffff" stroke="#0b57d0" stroke-width="2.5"/>
+  <text x="740" y="232" font-size="27" font-weight="bold" fill="#111111" text-anchor="middle">声変換</text>
+
+  <!-- Output box -->
+  <rect x="840" y="160" width="215" height="120" rx="10" fill="#ffffff" stroke="#333333" stroke-width="2.5"/>
+  <text x="947" y="200" font-size="24" font-weight="bold" fill="#111111" text-anchor="middle">出力デバイス</text>
+  <text x="947" y="234" font-size="24" font-weight="bold" fill="#0b57d0" text-anchor="middle">CABLE Input</text>
+  <text x="947" y="263" font-size="18" fill="#444444" text-anchor="middle">(VB-Audio Virtual Cable)</text>
+
+  <!-- Cable box -->
+  <rect x="1115" y="150" width="160" height="120" rx="10" fill="#ffffff" stroke="#333333" stroke-width="2.5"/>
+  <text x="1195" y="203" font-size="25" font-weight="bold" fill="#111111" text-anchor="middle">仮想ケーブル</text>
+  <text x="1195" y="240" font-size="21" fill="#444444" text-anchor="middle">VB-Cable</text>
+
+  <!-- VRChat box -->
+  <rect x="1310" y="105" width="260" height="105" rx="10" fill="#ffffff" stroke="#333333" stroke-width="2.5"/>
+  <text x="1440" y="152" font-size="28" font-weight="bold" fill="#111111" text-anchor="middle">VRChat</text>
+  <text x="1440" y="187" font-size="20" fill="#444444" text-anchor="middle">マイク: CABLE Output</text>
+
+  <!-- Discord box -->
+  <rect x="1310" y="240" width="260" height="105" rx="10" fill="#ffffff" stroke="#333333" stroke-width="2.5"/>
+  <text x="1440" y="287" font-size="28" font-weight="bold" fill="#111111" text-anchor="middle">Discord</text>
+  <text x="1440" y="322" font-size="20" fill="#444444" text-anchor="middle">マイク: CABLE Output</text>
+
+  <!-- Main arrows -->
+  <line x1="245" y1="210" x2="300" y2="210" stroke="#333333" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="470" y1="220" x2="495" y2="220" stroke="#333333" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="640" y1="220" x2="665" y2="220" stroke="#333333" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="810" y1="220" x2="835" y2="220" stroke="#333333" stroke-width="3" marker-end="url(#arrow)"/>
+  <line x1="1055" y1="210" x2="1110" y2="210" stroke="#333333" stroke-width="3" marker-end="url(#arrow)"/>
+  <polyline points="1275,185 1292,185 1292,157 1305,157" fill="none" stroke="#333333" stroke-width="3" marker-end="url(#arrow)"/>
+  <polyline points="1275,235 1292,235 1292,292 1305,292" fill="none" stroke="#333333" stroke-width="3" marker-end="url(#arrow)"/>
+
+  <!-- Monitor branch -->
+  <line x1="947" y1="280" x2="947" y2="352" stroke="#666666" stroke-width="2.5" marker-end="url(#arrowSub)"/>
+  <rect x="280" y="360" width="800" height="100" rx="10" fill="#ffffff" stroke="#666666" stroke-width="2" stroke-dasharray="7 5"/>
+  <text x="680" y="400" font-size="23" font-weight="bold" fill="#111111" text-anchor="middle">モニター（任意）</text>
+  <text x="680" y="437" font-size="21" fill="#444444" text-anchor="middle">出力デバイスにヘッドホンも追加すると、自分の変換声も聴けます</text>
+
+  <!-- Discord settings note -->
+  <rect x="1090" y="385" width="480" height="120" rx="10" fill="#ffffff" stroke="#666666" stroke-width="2" stroke-dasharray="7 5"/>
+  <text x="1112" y="422" font-size="21" font-weight="bold" fill="#111111">Discord の設定</text>
+  <text x="1112" y="455" font-size="20" fill="#444444">ノイズ抑制・エコー除去・自動ゲインは OFF</text>
+  <text x="1112" y="487" font-size="20" fill="#444444">ゲート（PTT / VAD）は片方だけ</text>
+</svg>

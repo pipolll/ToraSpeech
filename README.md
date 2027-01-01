@@ -102,6 +102,10 @@ https://tlano.booth.pm/items/9498137
 
 ToraSpeech の音声を VRChat のマイクへ届けるには、仮想オーディオデバイス（**[VB-CABLE](https://vb-audio.com/Cable/)** など）を導入して以下のように接続します。
 
+![音声ルーティング全体図](docs/images/audio-routing.svg)
+
+音声ルーティング全体図
+
 ### テキスト読み上げ時の経路
 ```text
 [ToraSpeech（音声出力）] ──▶ CABLE Input ══(VB-Cable)══▶ CABLE Output ──▶ [VRChat のマイク]
