@@ -56,6 +56,66 @@ class _Handler(BaseHTTPRequestHandler):
             return {}
         return parsed if isinstance(parsed, dict) else {}
 
+    def _read_multipart_files(self) -> dict[str, tuple[str, bytes]]:
+        """Parse a multipart/form-data body into {field: (filename, bytes)}.
+
+        Minimal parser for the model-import upload. Text fields come back
+        with an empty filename and their value as bytes.
+        """
+        ctype = self.headers.get("Content-Type") or ""
+        boundary = ""
+        for part in ctype.split(";"):
+            part = part.strip()
+            if part.startswith("boundary="):
+                boundary = part[len("boundary="):].strip().strip('"')
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if not boundary or length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        marker = ("--" + boundary).encode("utf-8", "replace")
+        fields: dict[str, tuple[str, bytes]] = {}
+        for segment in raw.split(marker):
+            if segment.startswith(b"\r\n"):
+                segment = segment[2:]
+            if segment.endswith(b"--"):
+                segment = segment[:-2]
+            if segment.endswith(b"\r\n"):
+                segment = segment[:-2]
+            head, sep, content = segment.partition(b"\r\n\r\n")
+            if not sep:
+                continue
+            field_name = ""
+            filename = ""
+            for line in head.decode("utf-8", "replace").split("\r\n"):
+                if ":" not in line:
+                    continue
+                key, value = line.split(":", 1)
+                if key.strip().lower() != "content-disposition":
+                    continue
+                for item in value.split(";"):
+                    item = item.strip()
+                    if item.startswith("name="):
+                        field_name = item[len("name="):].strip().strip('"')
+                    elif item.startswith("filename="):
+                        filename = item[len("filename="):].strip().strip('"')
+            if field_name:
+                fields[field_name] = (filename, content)
+        return fields
+
+    def _handle_import_upload(self) -> None:
+        fields = self._read_multipart_files()
+        files: dict[str, tuple[str, bytes]] = {}
+        for key in ("config", "weights"):
+            if key in fields:
+                files[key] = fields[key]
+        name = ""
+        if "name" in fields:
+            name = fields["name"][1].decode("utf-8", "replace").strip()
+        self._result(self.host.import_model_from_upload(files, name))
+
     def _result(self, outcome: tuple[bool, str]) -> None:
         ok, message = outcome
         self._send_json({"ok": ok, "result": message}, status=200 if ok else 400)
@@ -83,6 +143,9 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_json({"ok": False, "result": "not_found"}, status=404)
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib name
+        if self.path == "/api/output/import_upload":
+            self._handle_import_upload()
+            return
         body = self._read_json_body()
         host = self.host
         path = self.path
@@ -109,6 +172,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._result(host.set_voice(str(body.get("voice", ""))))
         elif path == "/api/output/refresh_models":
             self._result(host.refresh_models())
+        elif path == "/api/output/import_hf":
+            self._result(host.import_model_from_hf(str(body.get("repo", ""))))
         elif path == "/api/output/speed":
             self._result(host.set_speed(body.get("speed", 1.0)))
         elif path == "/api/output/devices":

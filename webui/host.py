@@ -789,6 +789,49 @@ class ToraSpeechWebHost:
         self.append_log(f"話者を変更しました: {voice}")
         return True, "ok"
 
+    def import_model_from_hf(self, repo_id: str) -> tuple[bool, str]:
+        from services.model_import import ModelImportError, import_hf_model
+
+        try:
+            entry = import_hf_model(repo_id)
+        except ModelImportError as exc:
+            return False, str(exc)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"モデルの追加に失敗しました: {exc}"
+        self.refresh_models()
+        self.append_log(f"モデルを追加しました: {entry.model_id} (Hugging Face: {repo_id.strip()})")
+        return True, f"モデル「{entry.model_id}」を追加しました。「モデル」の一覧から選べます。"
+
+    def import_model_from_upload(
+        self, files: dict[str, tuple[str, bytes]], name: str
+    ) -> tuple[bool, str]:
+        import shutil
+        import tempfile
+
+        from services.model_import import ModelImportError, import_local_model
+
+        config_item = files.get("config")
+        weights_item = files.get("weights")
+        if config_item is None or weights_item is None:
+            return False, "config.json と model.safetensors の両方を選んでください。"
+        if Path(config_item[0]).name != "config.json" or Path(weights_item[0]).name != "model.safetensors":
+            return False, "ファイル名は config.json と model.safetensors でなければいけません。"
+        staging = Path(tempfile.mkdtemp(prefix="toraspeech-import-"))
+        try:
+            (staging / "config.json").write_bytes(config_item[1])
+            (staging / "model.safetensors").write_bytes(weights_item[1])
+            try:
+                entry = import_local_model(staging, name=name or None)
+            except ModelImportError as exc:
+                return False, str(exc)
+            except Exception as exc:  # noqa: BLE001
+                return False, f"モデルの追加に失敗しました: {exc}"
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        self.refresh_models()
+        self.append_log(f"モデルを追加しました: {entry.model_id} (フォルダから追加)")
+        return True, f"モデル「{entry.model_id}」を追加しました。「モデル」の一覧から選べます。"
+
     def refresh_models(self) -> tuple[bool, str]:
         entries = self.tts_service.engine.refresh_models()
         self.tts_service.update_config(self.config, clear_cache=True)

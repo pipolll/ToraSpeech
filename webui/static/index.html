@@ -373,6 +373,16 @@
       <select id="output-voice"></select>
       <button type="button" id="models-refresh">モデル更新</button>
     </div>
+    <div class="row">
+      <span class="note">モデルの追加:</span>
+      <button type="button" id="import-folder-btn">フォルダから追加</button>
+      <input type="file" id="import-folder-input" webkitdirectory multiple hidden>
+      <label for="import-hf-repo" class="inline">Hugging Face</label>
+      <input type="text" id="import-hf-repo" placeholder="ユーザー名/モデル名" size="24">
+      <button type="button" id="import-hf-btn">HFから追加</button>
+      <span class="msg" id="import-msg" role="status"></span>
+    </div>
+    <div class="row"><span class="note">「フォルダから追加」では追加したいモデルのフォルダを選んでください（中の config.json と model.safetensors を取り込みます）。</span></div>
     <div class="row"><label>出力デバイス</label><span class="note">チェックしたデバイスへ同時再生します（変更は即保存されます）</span></div>
     <div class="device-box" id="output-devices"></div>
   </section>
@@ -818,6 +828,48 @@ $("output-speed").addEventListener("input", (e) => { $("output-speed-text").text
 $("output-model").addEventListener("change", (e) => api("/api/output/model", { model: e.target.value }).then(poll));
 $("output-voice").addEventListener("change", (e) => api("/api/output/voice", { voice: e.target.value }).then(poll));
 $("models-refresh").addEventListener("click", () => api("/api/output/refresh_models", {}).then(poll));
+$("import-folder-btn").addEventListener("click", () => $("import-folder-input").click());
+$("import-folder-input").addEventListener("change", async (e) => {
+  const files = Array.from(e.target.files || []);
+  e.target.value = "";
+  const msg = $("import-msg");
+  if (!files.length) return;
+  const cfg = files.find((f) => f.name === "config.json");
+  const wts = files.find((f) => f.name === "model.safetensors");
+  if (!cfg || !wts) {
+    msg.textContent = "config.json と model.safetensors が見つかりませんでした。モデルのフォルダを選んでください。";
+    return;
+  }
+  const folder = (cfg.webkitRelativePath || "").split("/")[0] || "";
+  const fd = new FormData();
+  fd.append("config", cfg);
+  fd.append("weights", wts);
+  if (folder) fd.append("name", folder);
+  msg.textContent = "モデルを取り込み中です...";
+  try {
+    const res = await fetch("/api/output/import_upload", { method: "POST", body: fd });
+    const data = await res.json();
+    msg.textContent = data.result || "";
+    if (data.ok) await poll();
+  } catch (err) {
+    msg.textContent = "モデルの取り込みに失敗しました。";
+  }
+});
+$("import-hf-btn").addEventListener("click", async () => {
+  const repo = $("import-hf-repo").value.trim();
+  const msg = $("import-msg");
+  if (!repo) {
+    msg.textContent = "Hugging Face のリポジトリID（ユーザー名/モデル名）を入力してください。";
+    return;
+  }
+  msg.textContent = "ダウンロード中です...";
+  const data = await api("/api/output/import_hf", { repo });
+  msg.textContent = data.result || "";
+  if (data.ok) {
+    $("import-hf-repo").value = "";
+    await poll();
+  }
+});
 $("osc-toggle").addEventListener("change", (e) => api("/api/osc/toggle", { enabled: e.target.checked }));
 
 async function sendText(clearAfter) {

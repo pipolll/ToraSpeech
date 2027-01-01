@@ -15,6 +15,7 @@ from queueing.speech_queue import SpeechJob, SpeechQueueWorker
 from services.audio_backend import AudioRefreshResult, get_audio_backend
 from services.chibi_asr_engine import ASRResult
 from services.model_manager import TTSModelEntry
+from services.model_import import ModelImportError, import_hf_model, import_local_model
 from services.osc_service import OSCService
 from services.paths import get_assets_dir, get_config_dir
 from services.tts_service import TTSService
@@ -266,6 +267,11 @@ class ChatToSpeechFrame(wx.Frame):
         refresh_models_btn.SetToolTip("models/tts/ フォルダを再スキャンして追加ボイスモデルを反映します")
         refresh_models_btn.Bind(wx.EVT_BUTTON, self.on_refresh_models)
         voice_row.Add(refresh_models_btn, flag=wx.ALIGN_CENTER_VERTICAL)
+
+        add_model_btn = wx.Button(out_parent, label="モデルを追加")
+        add_model_btn.SetToolTip("ボイスモデルをフォルダまたは Hugging Face から追加します")
+        add_model_btn.Bind(wx.EVT_BUTTON, self.on_add_model)
+        voice_row.Add(add_model_btn, flag=wx.LEFT | wx.ALIGN_CENTER_VERTICAL, border=8)
         audio_out_box.Add(voice_row, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=6)
 
         # Device header & list
@@ -538,6 +544,72 @@ class ChatToSpeechFrame(wx.Frame):
         self._save_config_to_disk()
         self._update_tts_status_ready()
         self.append_log(f"話者を変更しました: {voice}")
+
+    def on_add_model(self, event: wx.Event) -> None:
+        menu = wx.Menu()
+        local_item = menu.Append(wx.ID_ANY, "フォルダから追加...")
+        hf_item = menu.Append(wx.ID_ANY, "Hugging Face から追加...")
+        self.Bind(wx.EVT_MENU, self.on_import_model_local, local_item)
+        self.Bind(wx.EVT_MENU, self.on_import_model_hf, hf_item)
+        self.PopupMenu(menu)
+        menu.Destroy()
+
+    def on_import_model_local(self, _event: wx.Event) -> None:
+        dlg = wx.DirDialog(
+            self,
+            "追加するボイスモデルのフォルダを選んでください",
+            style=wx.DD_DEFAULT_STYLE,
+        )
+        try:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            src_dir = dlg.GetPath()
+        finally:
+            dlg.Destroy()
+        self._run_model_import(lambda: import_local_model(src_dir))
+
+    def on_import_model_hf(self, _event: wx.Event) -> None:
+        dlg = wx.TextEntryDialog(
+            self,
+            "Hugging Face のリポジトリID（例: ユーザー名/モデル名）を入力してください",
+            "Hugging Face からモデルを追加",
+        )
+        try:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            repo_id = dlg.GetValue().strip()
+        finally:
+            dlg.Destroy()
+        if not repo_id:
+            return
+        self._run_model_import(lambda: import_hf_model(repo_id))
+
+    def _run_model_import(self, import_fn) -> None:
+        def worker() -> None:
+            try:
+                entry = import_fn()
+            except ModelImportError as exc:
+                wx.CallAfter(self._show_model_import_error, str(exc))
+                return
+            except Exception as exc:  # noqa: BLE001
+                wx.CallAfter(self._show_model_import_error, f"モデルの追加に失敗しました: {exc}")
+                return
+            wx.CallAfter(self._on_model_imported, entry)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_model_imported(self, entry: TTSModelEntry) -> None:
+        self.refresh_model_and_voice_choices()
+        self.tts_service.update_config(self.config, clear_cache=True)
+        self.append_log(f"モデルを追加しました: {entry.model_id}")
+        wx.MessageBox(
+            f"モデル「{entry.model_id}」を追加しました。\n「モデル」の一覧から選べます。",
+            "モデルの追加",
+            wx.OK | wx.ICON_INFORMATION,
+        )
+
+    def _show_model_import_error(self, message: str) -> None:
+        wx.MessageBox(message, "モデルの追加", wx.OK | wx.ICON_ERROR)
 
     def on_refresh_models(self, _event: wx.Event) -> None:
         self.refresh_model_and_voice_choices()
