@@ -16,6 +16,7 @@ from services.audio_backend import AudioBackendManager, get_audio_backend
 from services.audio_input import MicrophoneCapture, SegmenterEvent, UtteranceSegmenter, VADConfig
 from services.chibi_asr_engine import ASRResult, ChibiASREngine
 from services.chibi_asr_v2_engine import ChibiASRV2Engine
+from services.vr_ptt import VrPttMonitor, normalize_vr_ptt_button, normalize_vr_ptt_controller
 
 _PUNCT_ONLY_RE = re.compile(r"^[\s、。,.!?？！・ー_…\-]+$")
 
@@ -194,6 +195,9 @@ class VoiceChangerSettings:
     engine: str = "v1"  # ASR engine: "v1" (chibi-asr) | "v2" (chibi-asr-v2 trial, REPORT22)
     model_dir_v2: str = "models/chibi-asr-v2"  # chibi-asr-v2 checkpoint dir (engine="v2")
     v2_beam_size: int = 1  # v2 search width; 1 = greedy (REPORT21: no silence hallucination, append-only partials)
+    vr_ptt_enabled: bool = False  # SteamVR controller PTT (config section "vr_ptt"; opt-in, default off)
+    vr_ptt_button: str = "trigger"  # trigger | grip | menu | a | touchpad | stick
+    vr_ptt_controller: str = "either"  # left | right | either
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> VoiceChangerSettings:
@@ -214,6 +218,9 @@ class VoiceChangerSettings:
         engine = str(asr.get("engine", "v1")).strip().lower()
         if engine not in ("v1", "v2"):
             engine = "v1"
+        vr_ptt = config.get("vr_ptt", {}) if isinstance(config, dict) else {}
+        if not isinstance(vr_ptt, dict):
+            vr_ptt = {}
         return cls(
             enabled=bool(asr.get("enabled", True)),
             model_dir=str(asr.get("model_dir", "models/chibi-asr") or "models/chibi-asr"),
@@ -249,6 +256,9 @@ class VoiceChangerSettings:
             engine=engine,
             model_dir_v2=str(asr.get("model_dir_v2", "models/chibi-asr-v2") or "models/chibi-asr-v2"),
             v2_beam_size=max(1, int(asr.get("v2_beam_size", 1))),
+            vr_ptt_enabled=bool(vr_ptt.get("enabled", False)),
+            vr_ptt_button=normalize_vr_ptt_button(vr_ptt.get("button", "trigger")),
+            vr_ptt_controller=normalize_vr_ptt_controller(vr_ptt.get("controller", "either")),
         )
 
     def to_vad_config(self) -> VADConfig:
@@ -348,6 +358,8 @@ class VoiceChangerService:
         self._manual_ptt_pressed = False
         self._hotkey_ptt_pressed = False
         self._ui_hotkey_ptt_pressed = False
+        self._vr_ptt_pressed = False
+        self._vr_ptt_monitor: VrPttMonitor | None = None
         self._utterance_epoch = 0
 
         self._stream_cond = threading.Condition()
@@ -467,6 +479,7 @@ class VoiceChangerService:
                 speech_prob_fn=prob_fn,
             )
 
+        self._sync_vr_ptt_monitor()
         if was_running and device_changed:
             self.stop()
             self.start()
@@ -486,6 +499,7 @@ class VoiceChangerService:
             self._manual_ptt_pressed = False
             self._hotkey_ptt_pressed = False
             self._ui_hotkey_ptt_pressed = False
+            self._vr_ptt_pressed = False
             self._utterance_epoch += 1
             device = self._settings.input_device or None
 
@@ -526,9 +540,11 @@ class VoiceChangerService:
             self._spec_thread.start()
             self._ptt_thread.start()
 
+        self._sync_vr_ptt_monitor()
         self._emit_state("待機中")
 
     def stop(self) -> None:
+        self._stop_vr_ptt_monitor()
         with self._lock:
             if not self._running:
                 return
@@ -640,10 +656,19 @@ class VoiceChangerService:
         self.stop()
         self.asr_engine.close()
 
+    def _combined_ptt_locked(self) -> bool:
+        """OR of every PTT source. Call with ``self._lock`` held."""
+        return (
+            self._manual_ptt_pressed
+            or self._hotkey_ptt_pressed
+            or self._ui_hotkey_ptt_pressed
+            or self._vr_ptt_pressed
+        )
+
     def set_manual_ptt(self, pressed: bool) -> None:
         with self._lock:
             self._manual_ptt_pressed = bool(pressed)
-            combined = self._manual_ptt_pressed or self._hotkey_ptt_pressed or self._ui_hotkey_ptt_pressed
+            combined = self._combined_ptt_locked()
             running = self._running
         if running:
             self._apply_ptt_state(combined)
@@ -654,10 +679,70 @@ class VoiceChangerService:
             if pressed_bool == self._ui_hotkey_ptt_pressed:
                 return
             self._ui_hotkey_ptt_pressed = pressed_bool
-            combined = self._manual_ptt_pressed or self._hotkey_ptt_pressed or self._ui_hotkey_ptt_pressed
+            combined = self._combined_ptt_locked()
             running = self._running
         if running:
             self._apply_ptt_state(combined)
+
+    def set_vr_ptt(self, pressed: bool) -> None:
+        """Feed the SteamVR controller PTT source (services.vr_ptt monitor).
+
+        OR'd with the manual button, the service's own hotkey polling
+        and the Web UI hotkey, exactly like the other sources; the gate
+        takes effect only in ``ptt`` mode (see ``_apply_ptt_state``).
+        """
+        with self._lock:
+            pressed_bool = bool(pressed)
+            if pressed_bool == self._vr_ptt_pressed:
+                return
+            self._vr_ptt_pressed = pressed_bool
+            combined = self._combined_ptt_locked()
+            running = self._running
+        if running:
+            self._apply_ptt_state(combined)
+
+    def _sync_vr_ptt_monitor(self) -> None:
+        """Start/stop the SteamVR PTT monitor to match current settings.
+
+        The monitor runs only while the service is running AND
+        ``vr_ptt.enabled`` is set; it is (re)created when the button /
+        controller selection changes.
+        """
+        with self._lock:
+            settings = self._settings
+            running = self._running
+            monitor = self._vr_ptt_monitor
+        want = bool(running and settings.vr_ptt_enabled)
+        if (
+            monitor is not None
+            and want
+            and monitor.button == settings.vr_ptt_button
+            and monitor.controller == settings.vr_ptt_controller
+        ):
+            return
+        if monitor is not None:
+            monitor.stop()
+            with self._lock:
+                if self._vr_ptt_monitor is monitor:
+                    self._vr_ptt_monitor = None
+        if not want:
+            return
+        monitor = VrPttMonitor(
+            button=settings.vr_ptt_button,
+            controller=settings.vr_ptt_controller,
+            on_pressed=self.set_vr_ptt,
+            on_log=self._emit_log,
+        )
+        with self._lock:
+            self._vr_ptt_monitor = monitor
+        monitor.start()
+
+    def _stop_vr_ptt_monitor(self) -> None:
+        with self._lock:
+            monitor = self._vr_ptt_monitor
+            self._vr_ptt_monitor = None
+        if monitor is not None:
+            monitor.stop()
 
     def _apply_ptt_state(self, active: bool) -> None:
         with self._lock:
@@ -681,7 +766,7 @@ class VoiceChangerService:
                 with self._lock:
                     if pressed != self._hotkey_ptt_pressed:
                         self._hotkey_ptt_pressed = pressed
-                        combined = self._manual_ptt_pressed or self._hotkey_ptt_pressed or self._ui_hotkey_ptt_pressed
+                        combined = self._combined_ptt_locked()
                         changed = True
                 if changed:
                     self._apply_ptt_state(combined)

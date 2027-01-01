@@ -12,6 +12,7 @@
 - **Web UI**：ブラウザから操作できる画面を追加（後述）。「高度なオプション」タブ（認識・合成の調整項目）と、入力／出力の波形を同じ時間軸で並べて遅延を実測表示する「変換テスト」タブがあります
 - **ボイスモデルの GUI インポート**：wx 版・Web UI の両方に「モデルを追加」ボタンを追加しました。フォルダ指定、または Hugging Face のリポジトリID指定で、配布されている chibi-tts モデルを取り込めます（従来どおり `models/tts/` へ手動でフォルダを置く方法も使えます）
 - **グローバル PTT ホットキー**：既定は「無変換」キー。複合キーやマウスボタンへの変更も可能
+- **VR向けPTT（SteamVRコントローラー）**：SteamVR 実行中、コントローラーのボタンを押している間だけマイクを開く PTT が使えます（設定 `vr_ptt`、既定は無効）。キーボードに触れない VR 中でも PTT 送信ができます
 - **wx 版 UI のプレーンテーマとレイアウト変更**（音声まわりを上部に配置）
 
 いずれも設定ファイル（`config/app_settings.json`）で切り替えでき、無効にすれば本家に近い挙動に戻せます。
@@ -42,6 +43,9 @@ launch_toraspeech_web.bat
 - `asr.engine`：音声認識エンジンの切り替え。`"v2"`＝chibi-asr-v2、`"v1"`＝従来の chibi-asr（このフォークの同梱設定では `"v2"` が選択されています）。変更後はアプリ／Web ホストの再起動が必要です。
 - `asr.model_dir_v2`：chibi-asr-v2 のモデルフォルダ（既定：`models/chibi-asr-v2`）。
 - `asr.v2_beam_size`：chibi-asr-v2 の探索ビーム数（同梱設定では `1`＝greedy。無音時の誤認が少なく、部分テキストが確定しやすい設定です）。
+- `vr_ptt.enabled`：SteamVR コントローラー PTT の有効化（既定：`false`）。有効にすると、SteamVR が動いている間だけ自動で接続してコントローラーを監視します（SteamVR が無い環境では何もしません）。PTT として使うには `asr.mode` を `"ptt"` にしてください。利用には Python パッケージ `openvr` が必要です（`requirements.txt` に含まれます）。
+- `vr_ptt.button`：PTT に使うボタン。`"trigger"`（既定）／`"grip"`／`"menu"`／`"a"`／`"touchpad"`／`"stick"` から選べます。
+- `vr_ptt.controller`：使うコントローラー。`"either"`（既定）／`"left"`／`"right"`。
 
 ## サポートについて
 

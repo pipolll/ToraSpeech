@@ -5,6 +5,8 @@ sounddevice>=0.4.6
 soundfile>=0.12.1,<1
 python-osc>=1.8.3
 requests>=2.32.0
+# SteamVR controller PTT (optional; only used when vr_ptt.enabled is true)
+openvr>=2.5.1
 safetensors>=0.4.0
 
 # PyTorch (install CPU wheel via setup.bat / --extra-index-url https://download.pytorch.org/whl/cpu)
