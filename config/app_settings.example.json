@@ -19,6 +19,9 @@
   "asr": {
     "enabled": true,
     "model_dir": "models/chibi-asr",
+    "engine": "v1",
+    "model_dir_v2": "models/chibi-asr-v2",
+    "v2_beam_size": 1,
     "device": "cpu",
     "preload_on_startup": false,
     "input_device": "",

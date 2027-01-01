@@ -15,6 +15,7 @@ import numpy as np
 from services.audio_backend import AudioBackendManager, get_audio_backend
 from services.audio_input import MicrophoneCapture, SegmenterEvent, UtteranceSegmenter, VADConfig
 from services.chibi_asr_engine import ASRResult, ChibiASREngine
+from services.chibi_asr_v2_engine import ChibiASRV2Engine
 
 _PUNCT_ONLY_RE = re.compile(r"^[\s、。,.!?？！・ー_…\-]+$")
 
@@ -190,6 +191,9 @@ class VoiceChangerSettings:
     speculative_silence_sec: float = 0.12  # trailing silence that triggers a speculative decode
     kv_cache_decode: bool = False  # beam search with KV cache (identical outputs, faster decode)
     wasapi_auto_convert: bool = True  # WASAPI input endpoints: let PortAudio convert sample rates in shared mode
+    engine: str = "v1"  # ASR engine: "v1" (chibi-asr) | "v2" (chibi-asr-v2 trial, REPORT22)
+    model_dir_v2: str = "models/chibi-asr-v2"  # chibi-asr-v2 checkpoint dir (engine="v2")
+    v2_beam_size: int = 1  # v2 search width; 1 = greedy (REPORT21: no silence hallucination, append-only partials)
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> VoiceChangerSettings:
@@ -207,6 +211,9 @@ class VoiceChangerSettings:
             vad_engine = "rms"
         raw_ptt_key = str(asr.get("ptt_key", DEFAULT_PTT_KEY) or DEFAULT_PTT_KEY)
         ptt_key = raw_ptt_key if raw_ptt_key in PTT_KEY_VK_MAP else DEFAULT_PTT_KEY
+        engine = str(asr.get("engine", "v1")).strip().lower()
+        if engine not in ("v1", "v2"):
+            engine = "v1"
         return cls(
             enabled=bool(asr.get("enabled", True)),
             model_dir=str(asr.get("model_dir", "models/chibi-asr") or "models/chibi-asr"),
@@ -239,6 +246,9 @@ class VoiceChangerSettings:
             speculative_silence_sec=min(1.0, max(0.05, float(asr.get("speculative_silence_sec", 0.12)))),
             kv_cache_decode=bool(asr.get("kv_cache_decode", False)),
             wasapi_auto_convert=bool(asr.get("wasapi_auto_convert", True)),
+            engine=engine,
+            model_dir_v2=str(asr.get("model_dir_v2", "models/chibi-asr-v2") or "models/chibi-asr-v2"),
+            v2_beam_size=max(1, int(asr.get("v2_beam_size", 1))),
         )
 
     def to_vad_config(self) -> VADConfig:
@@ -270,7 +280,7 @@ class VoiceChangerService:
         self,
         settings: VoiceChangerSettings,
         *,
-        asr_engine: ChibiASREngine | None = None,
+        asr_engine: ChibiASREngine | ChibiASRV2Engine | None = None,
         on_level: Callable[[float, bool], None] | None = None,
         on_partial: Callable[[str], None] | None = None,
         on_speech_activity: Callable[[bool], None] | None = None,
@@ -288,13 +298,26 @@ class VoiceChangerService:
         self._lock = threading.Lock()
         self._settings = settings
         self._audio_backend = audio_backend or get_audio_backend()
-        self.asr_engine = asr_engine or ChibiASREngine(
-            model_dir=settings.model_dir,
-            device=settings.device,
-            beam_size=settings.beam_size,
-            torch_threads=settings.torch_threads or None,
-            kv_cache_decode=settings.kv_cache_decode,
-        )
+        if asr_engine is not None:
+            self.asr_engine = asr_engine
+        elif settings.engine == "v2":
+            # Trial engine (REPORT22): selected once, at construction.
+            # Switching engines via update_settings is not supported;
+            # change asr.engine in the config and restart the host/app.
+            self.asr_engine = ChibiASRV2Engine(
+                model_dir=settings.model_dir_v2,
+                device=settings.device,
+                beam_size=settings.v2_beam_size,
+                torch_threads=settings.torch_threads or None,
+            )
+        else:
+            self.asr_engine = ChibiASREngine(
+                model_dir=settings.model_dir,
+                device=settings.device,
+                beam_size=settings.beam_size,
+                torch_threads=settings.torch_threads or None,
+                kv_cache_decode=settings.kv_cache_decode,
+            )
         self._on_level = on_level
         self._on_partial = on_partial
         self._on_speech_activity = on_speech_activity
@@ -428,9 +451,13 @@ class VoiceChangerService:
                 or new_settings.wasapi_auto_convert != self._settings.wasapi_auto_convert
             )
             self._settings = new_settings
-            self.asr_engine.model_dir = new_settings.model_dir
+            if isinstance(self.asr_engine, ChibiASRV2Engine):
+                self.asr_engine.model_dir = new_settings.model_dir_v2
+                self.asr_engine.beam_size = new_settings.v2_beam_size
+            else:
+                self.asr_engine.model_dir = new_settings.model_dir
+                self.asr_engine.beam_size = new_settings.beam_size
             self.asr_engine.device = new_settings.device
-            self.asr_engine.beam_size = new_settings.beam_size
             self.asr_engine.torch_threads = new_settings.torch_threads or None
             self.asr_engine.kv_cache_decode = new_settings.kv_cache_decode
             prob_fn = self._resolve_speech_prob_fn(new_settings)

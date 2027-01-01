@@ -106,13 +106,27 @@ def run_self_test(config: dict, report_path: str | Path) -> int:
 
         samples, sr = sf.read(io.BytesIO(wav), dtype="float32")
         asr_cfg = config.get("asr", {})
-        asr_engine = ChibiASREngine(
-            model_dir=str(asr_cfg.get("model_dir") or "models/chibi-asr"),
-            device=str(asr_cfg.get("device") or "cpu"),
-            beam_size=int(asr_cfg.get("beam_size", 4)),
-            torch_threads=int(asr_cfg.get("torch_threads", 0)) or None,
-            kv_cache_decode=bool(asr_cfg.get("kv_cache_decode", False)),
-        )
+        if not isinstance(asr_cfg, dict):
+            asr_cfg = {}
+        engine_kind = str(asr_cfg.get("engine", "v1")).strip().lower()
+        report["asr_engine"] = engine_kind
+        if engine_kind == "v2":
+            from services.chibi_asr_v2_engine import ChibiASRV2Engine
+
+            asr_engine = ChibiASRV2Engine(
+                model_dir=str(asr_cfg.get("model_dir_v2") or "models/chibi-asr-v2"),
+                device=str(asr_cfg.get("device") or "cpu"),
+                beam_size=int(asr_cfg.get("v2_beam_size", 1)),
+                torch_threads=int(asr_cfg.get("torch_threads", 0)) or None,
+            )
+        else:
+            asr_engine = ChibiASREngine(
+                model_dir=str(asr_cfg.get("model_dir") or "models/chibi-asr"),
+                device=str(asr_cfg.get("device") or "cpu"),
+                beam_size=int(asr_cfg.get("beam_size", 4)),
+                torch_threads=int(asr_cfg.get("torch_threads", 0)) or None,
+                kv_cache_decode=bool(asr_cfg.get("kv_cache_decode", False)),
+            )
         t1 = time.perf_counter()
         res = asr_engine.recognize(samples, sample_rate=int(sr))
         report["asr_elapsed_ms"] = round((time.perf_counter() - t1) * 1000.0, 1)
