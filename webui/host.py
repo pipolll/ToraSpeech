@@ -187,6 +187,13 @@ class ToraSpeechWebHost:
         self._input_starting = False
         self._tts_loading = False
         self._tts_load_generation = 0
+        # Explicit TTS load state for /api/status (REPORT40, must-fix 3):
+        # "idle" | "loading" | "ready" | "failed", plus the failure
+        # message when failed. Before this, a failed load was only
+        # written to the log and status() could not tell it apart from
+        # a load still in progress.
+        self._tts_tracked_state = "idle"
+        self._tts_tracked_error: str | None = None
 
         # --- OSC typing indicator state (mirrors the frame's typing logic) ---
         self._typing_text = False
@@ -526,6 +533,8 @@ class ToraSpeechWebHost:
             self._tts_load_generation += 1
             generation = self._tts_load_generation
             self._tts_loading = True
+            self._tts_tracked_state = "loading"
+            self._tts_tracked_error = None
 
         def _worker() -> None:
             try:
@@ -535,6 +544,8 @@ class ToraSpeechWebHost:
                 with self._lock:
                     if generation == self._tts_load_generation:
                         self._tts_loading = False
+                        self._tts_tracked_state = "ready"
+                        self._tts_tracked_error = None
                 self.append_log(
                     f"音声出力 準備完了: {entry.model_id} / 話者={self.tts_service.engine.active_voice} "
                     f"({self.tts_service.engine.load_time_sec:.2f}s)"
@@ -543,6 +554,8 @@ class ToraSpeechWebHost:
                 with self._lock:
                     if generation == self._tts_load_generation:
                         self._tts_loading = False
+                        self._tts_tracked_state = "failed"
+                        self._tts_tracked_error = str(exc)
                 self.append_log(f"音声出力モデル読込エラー: {exc}")
 
         threading.Thread(target=_worker, name="webui-tts-loader", daemon=True).start()
@@ -1349,11 +1362,34 @@ class ToraSpeechWebHost:
         ]
         return {"inputs": inputs, "outputs": outputs}
 
+    def _tts_load_state(self) -> tuple[str, str | None]:
+        """Reconciled TTS load state for status() (REPORT40, must-fix 3).
+
+        The tracked state wins, except that a ready engine always
+        reports "ready" (a model can also become ready through paths
+        that bypass this loader) and a tracked failure stays visible
+        until the next load attempt starts.
+        """
+        engine = self.tts_service.engine
+        with self._lock:
+            state = self._tts_tracked_state
+            error = self._tts_tracked_error
+        if engine.is_ready:
+            return "ready", None
+        if state == "failed":
+            return "failed", error
+        if state == "loading" or engine.is_loading or self._tts_loading:
+            return "loading", None
+        return state, error
+
     def _tts_status_text(self) -> str:
         engine = self.tts_service.engine
         if engine.is_ready:
             return f"準備完了 ({engine.active_voice})"
-        if engine.is_loading or self._tts_loading:
+        state, error = self._tts_load_state()
+        if state == "failed":
+            return f"読込失敗: {error}" if error else "読込失敗"
+        if state == "loading" or engine.is_loading or self._tts_loading:
             return "読込中..."
         return "未読込"
 
@@ -1369,6 +1405,7 @@ class ToraSpeechWebHost:
 
     def status(self) -> dict[str, Any]:
         engine = self.tts_service.engine
+        tts_load_state, tts_load_error = self._tts_load_state()
         asr_engine = self.voice_changer.asr_engine
         settings = self.voice_changer.settings
         models = [
@@ -1405,6 +1442,8 @@ class ToraSpeechWebHost:
                 "status": self._tts_status_text(),
                 "ready": bool(engine.is_ready),
                 "loading": bool(engine.is_loading or self._tts_loading),
+                "load_state": tts_load_state,
+                "load_error": tts_load_error,
                 "model": str(self.config.get("tts", {}).get("model") or ""),
                 "voice": str(self.config.get("tts", {}).get("voice") or ""),
                 "models": models,
