@@ -36,6 +36,45 @@ MODEL_DOWNLOAD_SPECS: dict[str, dict[str, object]] = {
 }
 
 
+# Optional model/speaker icons (display-only convention; not part of the
+# chibi-tts checkpoint format). A model folder may carry ``icon.<ext>``
+# and per-speaker overrides under ``icons/<speaker_id>.<ext>``.
+ICON_EXTENSIONS: tuple[str, ...] = (".png", ".jpg", ".jpeg", ".webp")
+
+
+def find_icon_file(folder: Path, stem: str) -> Path | None:
+    for ext in ICON_EXTENSIONS:
+        candidate = folder / f"{stem}{ext}"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def find_model_icon(model_dir: Path) -> Path | None:
+    """Return the model icon (``<model_dir>/icon.<ext>``), if one exists."""
+    return find_icon_file(model_dir, "icon")
+
+
+def find_speaker_icon(model_dir: Path, speaker_id: str) -> Path | None:
+    """Return a per-speaker icon (``<model_dir>/icons/<speaker_id>.<ext>``)."""
+    speaker = str(speaker_id or "").strip()
+    if not speaker or "/" in speaker or "\\" in speaker or speaker in (".", ".."):
+        return None
+    icons_dir = model_dir / "icons"
+    if not icons_dir.is_dir():
+        return None
+    return find_icon_file(icons_dir, speaker)
+
+
+def resolve_model_icon(model_dir: Path, speaker_id: str | None = None) -> Path | None:
+    """Resolve the icon to show: speaker icon -> model icon -> None."""
+    if speaker_id:
+        found = find_speaker_icon(model_dir, speaker_id)
+        if found is not None:
+            return found
+    return find_model_icon(model_dir)
+
+
 @dataclass(frozen=True)
 class TTSModelEntry:
     model_id: str
@@ -50,6 +89,23 @@ class TTSModelEntry:
         if self.name and self.name != self.model_id:
             return f"{self.model_id} ({self.name})"
         return self.model_id
+
+    def icon_path(self, voice: str | None = None) -> Path | None:
+        """Resolved icon for this model (optionally for one speaker)."""
+        return resolve_model_icon(self.path, voice)
+
+    def icon_version(self, voice: str | None = None) -> int:
+        """mtime (seconds) of the resolved icon, 0 when there is none.
+
+        UIs use this as a cache-buster so a replaced icon refreshes.
+        """
+        found = self.icon_path(voice)
+        if found is None:
+            return 0
+        try:
+            return int(found.stat().st_mtime)
+        except OSError:
+            return 0
 
 
 def is_valid_tts_model_dir(model_dir: Path) -> bool:

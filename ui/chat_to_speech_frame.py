@@ -252,6 +252,9 @@ class ChatToSpeechFrame(wx.Frame):
 
         # Model & Voice row
         voice_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.model_icon_bitmap = wx.StaticBitmap(out_parent, size=(112, 112))
+        self.model_icon_bitmap.Hide()
+        voice_row.Add(self.model_icon_bitmap, flag=wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, border=10)
         voice_row.Add(wx.StaticText(out_parent, label="モデル:"), flag=wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, border=4)
         self.model_choice = wx.Choice(out_parent)
         self.model_choice.Bind(wx.EVT_CHOICE, self.on_model_choice)
@@ -486,6 +489,7 @@ class ChatToSpeechFrame(wx.Frame):
             self.voice_choice.Append("-")
             self.voice_choice.SetSelection(0)
             self.voice_choice.Enable(False)
+            self._update_model_icon()
             return
 
         self.model_choice.Enable(True)
@@ -509,6 +513,45 @@ class ChatToSpeechFrame(wx.Frame):
         tts_cfg = self.config.setdefault("tts", {})
         tts_cfg["model"] = chosen_model.model_id
         tts_cfg["voice"] = chosen_model.voices[voice_idx]
+        self._update_model_icon()
+
+    def _update_model_icon(self) -> None:
+        """Show the selected model/speaker icon (icon.png convention), if any."""
+        ctrl = getattr(self, "model_icon_bitmap", None)
+        if ctrl is None:
+            return
+        entry: TTSModelEntry | None = None
+        entries = getattr(self, "_model_entries", []) or []
+        idx = self.model_choice.GetSelection()
+        if 0 <= idx < len(entries):
+            entry = entries[idx]
+        voice = ""
+        try:
+            voice = self.voice_choice.GetStringSelection().strip()
+        except Exception:  # noqa: BLE001
+            voice = ""
+        icon = entry.icon_path(voice or None) if entry is not None else None
+        shown = False
+        if icon is not None:
+            try:
+                image = wx.Image(str(icon))
+                if image.IsOk():
+                    width, height = image.GetSize()
+                    scale = min(112 / max(width, 1), 112 / max(height, 1), 1.0)
+                    if scale < 1.0:
+                        image = image.Scale(
+                            max(1, int(width * scale)),
+                            max(1, int(height * scale)),
+                            wx.IMAGE_QUALITY_HIGH,
+                        )
+                    ctrl.SetBitmap(wx.Bitmap(image))
+                    shown = True
+            except Exception:  # noqa: BLE001 - the icon is decorative only
+                shown = False
+        ctrl.Show(shown)
+        parent = ctrl.GetParent()
+        if parent is not None:
+            parent.Layout()
 
     def on_model_choice(self, _event: wx.Event) -> None:
         idx = self.model_choice.GetSelection()
@@ -532,6 +575,7 @@ class ChatToSpeechFrame(wx.Frame):
         self.tts_service.update_config(self.config, clear_cache=True)
         self._save_config_to_disk()
         self.append_log(f"モデルを切替中: {entry.model_id} / 話者: {next_voice}")
+        self._update_model_icon()
         self._load_tts_model_async(warmup=False)
 
     def on_voice_choice(self, _event: wx.Event) -> None:
@@ -543,7 +587,9 @@ class ChatToSpeechFrame(wx.Frame):
         self.tts_service.update_config(self.config, clear_cache=False)
         self._save_config_to_disk()
         self._update_tts_status_ready()
+        self._update_model_icon()
         self.append_log(f"話者を変更しました: {voice}")
+
 
     def on_add_model(self, event: wx.Event) -> None:
         menu = wx.Menu()

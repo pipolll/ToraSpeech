@@ -10,6 +10,7 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 from webui.host import ToraSpeechWebHost
 
@@ -108,7 +109,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _handle_import_upload(self) -> None:
         fields = self._read_multipart_files()
         files: dict[str, tuple[str, bytes]] = {}
-        for key in ("config", "weights"):
+        for key in ("config", "weights", "icon"):
             if key in fields:
                 files[key] = fields[key]
         name = ""
@@ -121,26 +122,48 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_json({"ok": ok, "result": message}, status=200 if ok else 400)
 
     # -- routes --------------------------------------------------------
+    def _send_image(self, body: bytes, content_type: str) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self) -> None:  # noqa: N802 - stdlib name
-        if self.path in ("/", "/index.html"):
+        parsed = urlparse(self.path)
+        route = parsed.path
+        if route in ("/", "/index.html"):
             self._send_html(_read_index_html())
             return
-        if self.path == "/api/status":
+        if route == "/api/status":
             self._send_json(self.host.status())
             return
-        if self.path == "/api/devices":
+        if route == "/api/devices":
             self._send_json(self.host.list_devices())
             return
-        if self.path == "/api/advanced":
+        if route == "/api/advanced":
             self._send_json(self.host.get_advanced_settings())
             return
-        if self.path == "/api/hotkey":
+        if route == "/api/hotkey":
             self._send_json(self.host.get_hotkey())
             return
-        if self.path == "/api/test/waveform":
+        if route == "/api/test/waveform":
             self._send_json(self.host.test_waveform())
             return
+        if route == "/api/output/icon":
+            query = parse_qs(parsed.query)
+            model = (query.get("model") or [""])[0]
+            voice = (query.get("voice") or [""])[0]
+            found = self.host.model_icon(model, voice)
+            if found is None:
+                self._send_json({"ok": False, "result": "no_icon"}, status=404)
+                return
+            body, content_type = found
+            self._send_image(body, content_type)
+            return
         self._send_json({"ok": False, "result": "not_found"}, status=404)
+
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib name
         if self.path == "/api/output/import_upload":

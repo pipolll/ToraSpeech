@@ -802,6 +802,28 @@ class ToraSpeechWebHost:
         self.append_log(f"モデルを追加しました: {entry.model_id} (Hugging Face: {repo_id.strip()})")
         return True, f"モデル「{entry.model_id}」を追加しました。「モデル」の一覧から選べます。"
 
+    _ICON_CONTENT_TYPES = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }
+
+    def model_icon(self, model_id: str, voice: str) -> tuple[bytes, str] | None:
+        """Resolved icon image bytes + content type for a model/speaker."""
+        entries = self.tts_service.engine.list_models()
+        entry = next((e for e in entries if e.model_id == model_id), None)
+        if entry is None:
+            return None
+        icon = entry.icon_path(voice or None)
+        if icon is None:
+            return None
+        try:
+            data = icon.read_bytes()
+        except OSError:
+            return None
+        return data, self._ICON_CONTENT_TYPES.get(icon.suffix.lower(), "application/octet-stream")
+
     def import_model_from_upload(
         self, files: dict[str, tuple[str, bytes]], name: str
     ) -> tuple[bool, str]:
@@ -816,10 +838,21 @@ class ToraSpeechWebHost:
             return False, "config.json と model.safetensors の両方を選んでください。"
         if Path(config_item[0]).name != "config.json" or Path(weights_item[0]).name != "model.safetensors":
             return False, "ファイル名は config.json と model.safetensors でなければいけません。"
+        icon_item = files.get("icon")
+        icon_ext = ""
+        if icon_item is not None:
+            icon_ext = Path(icon_item[0]).suffix.lower()
+            if icon_ext not in self._ICON_CONTENT_TYPES:
+                return False, "アイコン画像は PNG / JPEG / WebP のいずれかにしてください。"
+            if len(icon_item[1]) > 10 * 1024 * 1024:
+                return False, "アイコン画像が大きすぎます（10MBまで）。"
         staging = Path(tempfile.mkdtemp(prefix="toraspeech-import-"))
         try:
             (staging / "config.json").write_bytes(config_item[1])
             (staging / "model.safetensors").write_bytes(weights_item[1])
+            if icon_item is not None:
+                (staging / f"icon{icon_ext}").write_bytes(icon_item[1])
+
             try:
                 entry = import_local_model(staging, name=name or None)
             except ModelImportError as exc:
@@ -1271,7 +1304,13 @@ class ToraSpeechWebHost:
         asr_engine = self.voice_changer.asr_engine
         settings = self.voice_changer.settings
         models = [
-            {"id": entry.model_id, "label": entry.display_label, "voices": list(entry.voices)}
+            {
+                "id": entry.model_id,
+                "label": entry.display_label,
+                "voices": list(entry.voices),
+                "icon_v": entry.icon_version(),
+                "voice_icon_v": {v: entry.icon_version(v) for v in entry.voices},
+            }
             for entry in engine.list_models()
         ]
         with self._lock:

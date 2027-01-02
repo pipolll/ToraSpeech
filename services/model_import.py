@@ -150,6 +150,18 @@ def import_hf_model(repo_id: str, name: str | None = None) -> TTSModelEntry:
                     f"Hugging Face から {filename} をダウンロードできませんでした: {exc}"
                 ) from exc
         _validate_checkpoint_dir(staging)
+        # Optional icon: if the repo carries icon.<ext>, keep it so the
+        # UIs can show the model's face. Absence is perfectly fine.
+        from services.model_manager import ICON_EXTENSIONS
+
+        for ext in ICON_EXTENSIONS:
+            icon_dest = staging / f"icon{ext}"
+            try:
+                download_hf_file(repo, f"icon{ext}", icon_dest, timeout_sec=30.0)
+                break
+            except Exception:  # noqa: BLE001 - icon is optional
+                icon_dest.unlink(missing_ok=True)
+                icon_dest.with_suffix(icon_dest.suffix + ".part").unlink(missing_ok=True)
         staging.rename(dest)
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
