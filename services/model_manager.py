@@ -11,7 +11,9 @@ from services.paths import get_models_dir, resolve_app_path
 
 HF_BASE_URL = "https://huggingface.co"
 
-# Download specs for automatic setup when models are missing.
+# Download specs for the official model set. These are only ever used
+# by explicit, user-triggered downloads (the DownloadModels tool and
+# the Web UI's download button); nothing downloads automatically.
 MODEL_DOWNLOAD_SPECS: dict[str, dict[str, object]] = {
     "chibi-yomi": {
         "repo": "simulacra-inc/chibi-yomi",
@@ -262,3 +264,87 @@ def ensure_hf_model(
         download_hf_file(repo_id, filename, dest, on_progress=on_progress)
 
     return target_dir
+
+
+# The fork's v2 ASR engine model. It has no MODEL_DOWNLOAD_SPECS entry
+# (that table is upstream's), so it is fetched with download_hf_file
+# directly -- the same split tools/download_models_fork.py uses.
+ASR_V2_REPO_ID = "simulacra-inc/chibi-asr-v2"
+ASR_V2_FILES: tuple[str, ...] = ("config.json", "model.safetensors")
+
+# Total size of the official model set in MB (measured when the fork exe
+# package was built: chibi-asr 105.8 + chibi-asr-v2 95.4 + chibi-yomi
+# 39.2 + chibi-tts 17.3 + chibi-tts-torano 17.3). The Web UI shows this
+# in its download confirmation so users know what they are fetching.
+OFFICIAL_MODELS_TOTAL_MB = 275
+
+
+def ensure_asr_v2_model(
+    models_dir: Path | None = None,
+    *,
+    force: bool = False,
+    on_log: Callable[[str], None] | None = None,
+    on_progress: Callable[[str, int, int], None] | None = None,
+) -> Path:
+    """Fetch the chibi-asr-v2 weights into ``<models_dir>/chibi-asr-v2``."""
+    root = models_dir.resolve() if models_dir is not None else get_models_dir().resolve()
+    target_dir = root / "chibi-asr-v2"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for filename in ASR_V2_FILES:
+        dest = target_dir / filename
+        if dest.is_file() and dest.stat().st_size > 0 and not force:
+            if on_log is not None:
+                on_log(f"[SKIP] chibi-asr-v2/{filename} は既に存在します")
+            continue
+        if on_log is not None:
+            on_log(f"[DL] {ASR_V2_REPO_ID}/{filename} -> {dest}")
+        download_hf_file(ASR_V2_REPO_ID, filename, dest, on_progress=on_progress)
+    return target_dir
+
+
+def official_models_present(models_dir: Path | None = None) -> bool:
+    """True when every model of the official set is on disk and valid."""
+    root = models_dir.resolve() if models_dir is not None else get_models_dir().resolve()
+    if not is_valid_yomi_dir(root / "chibi-yomi"):
+        return False
+    if not is_valid_asr_dir(root / "chibi-asr"):
+        return False
+    if not is_valid_asr_dir(root / "chibi-asr-v2"):
+        return False
+    tts_ids = {entry.model_id for entry in discover_tts_models(root / "tts")}
+    return "chibi-tts" in tts_ids and "chibi-tts-torano" in tts_ids
+
+
+def download_official_models(
+    models_dir: Path | None = None,
+    *,
+    force: bool = False,
+    on_log: Callable[[str], None] | None = None,
+    on_progress: Callable[[str, int, int], None] | None = None,
+) -> Path:
+    """Download the full official model set (the DownloadModels set).
+
+    This is the one explicit, user-triggered download route shared by
+    ``tools/download_models_fork.py`` (same members, same order) and the
+    Web UI's download button. Nothing calls it implicitly: files that
+    already exist are skipped, so it also repairs a partial set.
+    """
+    root = models_dir.resolve() if models_dir is not None else get_models_dir().resolve()
+    ensure_hf_model(
+        "chibi-yomi", root / "chibi-yomi",
+        force=force, on_log=on_log, on_progress=on_progress,
+    )
+    ensure_hf_model(
+        "chibi-tts-torano", root / "tts" / "chibi-tts-torano",
+        force=force, on_log=on_log, on_progress=on_progress,
+    )
+    ensure_hf_model(
+        "chibi-tts", root / "tts" / "chibi-tts",
+        force=force, on_log=on_log, on_progress=on_progress,
+    )
+    ensure_hf_model(
+        "chibi-asr", root / "chibi-asr",
+        force=force, on_log=on_log, on_progress=on_progress,
+    )
+    ensure_asr_v2_model(root, force=force, on_log=on_log, on_progress=on_progress)
+    return root

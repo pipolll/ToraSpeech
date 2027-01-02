@@ -44,6 +44,7 @@ from services.audio_input import (
 )
 from services.audio_player import AudioPlayer
 from services.chibi_asr_engine import ASRResult
+from services.model_manager import download_official_models, official_models_present
 from services.osc_service import OSCService
 from services.paths import get_config_dir
 from services.voice_changer import VoiceChangerService, VoiceChangerSettings
@@ -207,6 +208,19 @@ class ToraSpeechWebHost:
         self._monitor_queue: queue.Queue = queue.Queue(maxsize=64)
         self._monitor_stop = threading.Event()
         self._monitor_thread: threading.Thread | None = None
+
+        # --- Official model download (Web UI button; REPORT39) ---
+        # Nothing downloads on startup or first use. The download runs
+        # only when the user presses the Web UI's download button and
+        # confirms; this state is what /api/status reports as progress.
+        self._download_lock = threading.Lock()
+        self._download_state: dict[str, Any] = {
+            "state": "idle",  # idle | running | done | error
+            "file": "",
+            "downloaded": 0,
+            "total": 0,
+            "message": "",
+        }
 
         # --- Services (same construction as app_main + the wx frame) ---
         self.tts_service = build_tts_service(config)
@@ -788,6 +802,60 @@ class ToraSpeechWebHost:
         self._save_config_to_disk()
         self.append_log(f"話者を変更しました: {voice}")
         return True, "ok"
+
+    # ------------------------------------------------------------------
+    # Official model download (explicit, confirmation-gated in the UI)
+    # ------------------------------------------------------------------
+    def official_download_status(self) -> dict[str, Any]:
+        with self._download_lock:
+            snapshot = dict(self._download_state)
+        try:
+            present = official_models_present()
+        except Exception:  # noqa: BLE001 - status must never fail on this
+            present = False
+        return {"present": present, **snapshot}
+
+    def start_official_download(self) -> tuple[bool, str]:
+        with self._download_lock:
+            if self._download_state["state"] == "running":
+                return False, "ダウンロードは既に進行中です。"
+        if official_models_present():
+            return True, "公式モデル一式は既にダウンロード済みです。"
+        with self._download_lock:
+            self._download_state = {
+                "state": "running", "file": "", "downloaded": 0, "total": 0, "message": "",
+            }
+        threading.Thread(
+            target=self._official_download_worker,
+            name="webui-official-download",
+            daemon=True,
+        ).start()
+        self.append_log("公式モデル一式のダウンロードを開始しました")
+        return True, "ダウンロードを開始しました。進み具合はこの画面に表示されます。"
+
+    def _official_download_worker(self) -> None:
+        def _progress(filename: str, downloaded: int, total: int) -> None:
+            with self._download_lock:
+                self._download_state.update(
+                    file=filename, downloaded=downloaded, total=total
+                )
+
+        try:
+            download_official_models(on_log=self.append_log, on_progress=_progress)
+        except Exception as exc:  # noqa: BLE001
+            with self._download_lock:
+                self._download_state = {
+                    "state": "error", "file": "", "downloaded": 0, "total": 0,
+                    "message": str(exc),
+                }
+            self.append_log(f"公式モデルのダウンロードに失敗しました: {exc}")
+            return
+        with self._download_lock:
+            self._download_state = {
+                "state": "done", "file": "", "downloaded": 0, "total": 0, "message": "",
+            }
+        self.append_log("公式モデル一式のダウンロードが完了しました")
+        self.refresh_models()
 
     def import_model_from_hf(self, repo_id: str) -> tuple[bool, str]:
         from services.model_import import ModelImportError, import_hf_model
@@ -1371,6 +1439,7 @@ class ToraSpeechWebHost:
                 "queue": snapshot["queue_size"],
             },
             "osc": {"send": self.send_osc},
+            "download": self.official_download_status(),
             "hotkey": self.get_hotkey(),
             "text": {
                 "limit": self.text_limit,

@@ -287,6 +287,22 @@
   .msg { font-size: 14px; }
   .msg.ok { color: var(--ok); }
   .msg.ng { color: var(--rec); }
+  .note.warn { color: var(--rec); font-weight: 700; }
+  progress.dl { width: 220px; height: 14px; }
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45);
+    display: flex; align-items: center; justify-content: center;
+    padding: 16px; z-index: 50;
+  }
+  .modal {
+    background: var(--panel); color: var(--ink);
+    border: 1px solid var(--line); border-top: 3px solid var(--accent);
+    max-width: 560px; width: 100%; padding: 20px 24px 24px;
+    max-height: 90vh; overflow-y: auto;
+  }
+  .modal h3 { margin: 0 0 12px; font-size: 17px; line-height: 1.5; }
+  .modal ul { margin: 8px 0; padding-left: 1.4em; }
+  .modal .row { margin-bottom: 0; }
   footer { max-width: 920px; margin: 0 auto; padding: 0 16px 32px; }
   @media (max-width: 560px) {
     main { padding: 12px 8px 32px; }
@@ -378,6 +394,14 @@
       <label for="output-voice" class="inline">話者</label>
       <select id="output-voice"></select>
       <button type="button" id="models-refresh">モデル更新</button>
+    </div>
+    <div class="row" id="dl-missing-row" hidden>
+      <span class="note warn">モデルがまだダウンロードされていません。下のボタンから公式モデル一式（約275MB）を取得できます。</span>
+    </div>
+    <div class="row">
+      <button type="button" id="dl-open">公式モデルをダウンロード</button>
+      <progress class="dl" id="dl-progress" max="100" value="0" hidden></progress>
+      <span class="msg" id="dl-msg" role="status"></span>
     </div>
     <div class="row">
       <span class="note">モデルの追加:</span>
@@ -508,6 +532,24 @@
 <footer>
   <p class="note">ToraSpeech Web UI は wx 版デスクトップアプリと同じサービスを共有する実験的な画面です。wx 版と Web UI を同時に起動するとマイク／スピーカーを取り合うため、どちらか一方だけを使ってください。</p>
 </footer>
+
+<!-- 公式モデル ダウンロード確認 -->
+<div class="modal-backdrop" id="dl-modal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="dl-modal-title">
+    <h3 id="dl-modal-title">公式モデルをダウンロードしますか？</h3>
+    <p class="note">公式モデル一式を Hugging Face からダウンロードします。内訳は次のとおりです。</p>
+    <ul>
+      <li>読み上げ用：chibi-yomi</li>
+      <li>音声モデル：chibi-tts／chibi-tts-torano</li>
+      <li>音声認識：chibi-asr／chibi-asr-v2</li>
+    </ul>
+    <p class="note">合計サイズは <strong>約275MB</strong> です。すでにダウンロード済みのファイルはスキップされます。ダウンロードはこの確認のあとにだけ始まります（自動では始まりません）。</p>
+    <div class="row">
+      <button type="button" id="dl-confirm" class="primary">ダウンロードする</button>
+      <button type="button" id="dl-cancel">キャンセル</button>
+    </div>
+  </div>
+</div>
 
 <script>
 "use strict";
@@ -702,6 +744,36 @@ function render(st) {
   }
   syncSelect(voiceSel, st.output.voice);
   updateModelIcons(currentModel, voiceSel.value);
+
+  // official model download state (button + confirmation modal)
+  const dl = st.download || { present: false, state: "idle", file: "", downloaded: 0, total: 0, message: "" };
+  const dlBtn = $("dl-open");
+  const dlBar = $("dl-progress");
+  const dlMsg = $("dl-msg");
+  dlBtn.disabled = dl.state === "running";
+  $("dl-missing-row").hidden = dl.present || dl.state === "running";
+  if (dl.state === "running") {
+    dlBar.hidden = false;
+    if (dl.total > 0) {
+      dlBar.value = Math.floor((dl.downloaded / dl.total) * 100);
+      dlMsg.textContent = "ダウンロード中: " + dl.file + "（" + (dl.downloaded / 1048576).toFixed(1) + " / " + (dl.total / 1048576).toFixed(1) + " MB）";
+    } else {
+      dlBar.removeAttribute("value");
+      dlMsg.textContent = "ダウンロード中...";
+    }
+  } else if (dl.state === "done") {
+    dlBar.hidden = true;
+    dlMsg.textContent = "ダウンロードが完了しました。モデルを選べます。";
+  } else if (dl.state === "error") {
+    dlBar.hidden = true;
+    dlMsg.textContent = "ダウンロードに失敗しました: " + (dl.message || "");
+  } else if (dl.present) {
+    dlBar.hidden = true;
+    dlMsg.textContent = "公式モデル一式はダウンロード済みです。";
+  } else {
+    dlBar.hidden = true;
+    dlMsg.textContent = "";
+  }
   if (devicesCache) {
     const configured = new Set(st.output.devices_configured);
     document.querySelectorAll("#output-devices input[type=checkbox]").forEach((cb) => {
@@ -876,6 +948,15 @@ $("output-speed").addEventListener("input", (e) => { $("output-speed-text").text
 $("output-model").addEventListener("change", (e) => api("/api/output/model", { model: e.target.value }).then(poll));
 $("output-voice").addEventListener("change", (e) => api("/api/output/voice", { voice: e.target.value }).then(poll));
 $("models-refresh").addEventListener("click", () => api("/api/output/refresh_models", {}).then(poll));
+$("dl-open").addEventListener("click", () => { $("dl-modal").hidden = false; });
+$("dl-cancel").addEventListener("click", () => { $("dl-modal").hidden = true; });
+$("dl-modal").addEventListener("click", (e) => { if (e.target === $("dl-modal")) $("dl-modal").hidden = true; });
+$("dl-confirm").addEventListener("click", async () => {
+  $("dl-modal").hidden = true;
+  const res = await api("/api/output/download_official", {});
+  if (!res.ok) $("dl-msg").textContent = res.result || "";
+  poll();
+});
 $("import-folder-btn").addEventListener("click", () => $("import-folder-input").click());
 $("import-folder-input").addEventListener("change", async (e) => {
   const files = Array.from(e.target.files || []);

@@ -197,6 +197,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._result(host.refresh_models())
         elif path == "/api/output/import_hf":
             self._result(host.import_model_from_hf(str(body.get("repo", ""))))
+        elif path == "/api/output/download_official":
+            self._result(host.start_official_download())
         elif path == "/api/output/speed":
             self._result(host.set_speed(body.get("speed", 1.0)))
         elif path == "/api/output/devices":
