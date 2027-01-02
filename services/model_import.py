@@ -86,6 +86,28 @@ def _register_copied_model(dest: Path, name: str) -> TTSModelEntry:
     return entry
 
 
+def _fetch_optional_icon(repo: str, staging: Path) -> None:
+    """Best-effort icon fetch for an HF import (never fails the import).
+
+    The repo may carry the icon under its final name (``icon.<ext>``) or
+    as the model card's illustration (``illustration.<ext>``). The fork
+    author's published voices use the latter, so it is saved under the
+    ``icon`` name the UIs resolve (REPORT37 sidecar convention).
+    Absence is perfectly fine.
+    """
+    from services.model_manager import ICON_EXTENSIONS
+
+    for stem in ("icon", "illustration"):
+        for ext in ICON_EXTENSIONS:
+            icon_dest = staging / f"icon{ext}"
+            try:
+                download_hf_file(repo, f"{stem}{ext}", icon_dest, timeout_sec=30.0)
+                return
+            except Exception:  # noqa: BLE001 - icon is optional
+                icon_dest.unlink(missing_ok=True)
+                (staging / f"icon{ext}.part").unlink(missing_ok=True)
+
+
 def import_local_model(src_dir: str | Path, name: str | None = None) -> TTSModelEntry:
     """Copy a local checkpoint folder into ``models/tts/<name>``."""
     src = Path(src_dir).expanduser().resolve()
@@ -150,18 +172,7 @@ def import_hf_model(repo_id: str, name: str | None = None) -> TTSModelEntry:
                     f"Hugging Face から {filename} をダウンロードできませんでした: {exc}"
                 ) from exc
         _validate_checkpoint_dir(staging)
-        # Optional icon: if the repo carries icon.<ext>, keep it so the
-        # UIs can show the model's face. Absence is perfectly fine.
-        from services.model_manager import ICON_EXTENSIONS
-
-        for ext in ICON_EXTENSIONS:
-            icon_dest = staging / f"icon{ext}"
-            try:
-                download_hf_file(repo, f"icon{ext}", icon_dest, timeout_sec=30.0)
-                break
-            except Exception:  # noqa: BLE001 - icon is optional
-                icon_dest.unlink(missing_ok=True)
-                icon_dest.with_suffix(icon_dest.suffix + ".part").unlink(missing_ok=True)
+        _fetch_optional_icon(repo, staging)
         staging.rename(dest)
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)

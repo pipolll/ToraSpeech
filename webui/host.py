@@ -44,7 +44,12 @@ from services.audio_input import (
 )
 from services.audio_player import AudioPlayer
 from services.chibi_asr_engine import ASRResult
-from services.model_manager import download_official_models, official_models_present
+from services.model_manager import (
+    EXTRA_VOICE_MODELS,
+    download_official_models,
+    extra_voice_present,
+    official_models_present,
+)
 from services.osc_service import OSCService
 from services.paths import get_config_dir
 from services.voice_changer import VoiceChangerService, VoiceChangerSettings
@@ -228,6 +233,13 @@ class ToraSpeechWebHost:
             "total": 0,
             "message": "",
         }
+
+        # --- Extra published voices download (Web UI; REPORT41) ---
+        # Per-model state for the one-click "追加ボイス" downloads.
+        # Downloads run on worker threads through the existing HF
+        # import machinery; /api/status reports each model's state.
+        self._voices_lock = threading.Lock()
+        self._voices_state: dict[str, dict[str, str]] = {}
 
         # --- Services (same construction as app_main + the wx frame) ---
         self.tts_service = build_tts_service(config)
@@ -870,6 +882,101 @@ class ToraSpeechWebHost:
         self.append_log("公式モデル一式のダウンロードが完了しました")
         self.refresh_models()
 
+    # ------------------------------------------------------------------
+    # Extra published voices (one-click download from the Web UI)
+    # ------------------------------------------------------------------
+    def extra_voices_status(self) -> list[dict[str, Any]]:
+        with self._voices_lock:
+            states = {key: dict(value) for key, value in self._voices_state.items()}
+        result: list[dict[str, Any]] = []
+        for spec in EXTRA_VOICE_MODELS:
+            model_id = spec["model_id"]
+            try:
+                present = extra_voice_present(model_id)
+            except Exception:  # noqa: BLE001 - status must never fail on this
+                present = False
+            state = states.get(model_id, {"state": "idle", "message": ""})
+            result.append(
+                {
+                    "id": model_id,
+                    "repo": spec["repo"],
+                    "label": spec["label"],
+                    "present": present,
+                    "state": "done" if present else state["state"],
+                    "message": state["message"],
+                }
+            )
+        return result
+
+    def _set_voice_state(self, model_id: str, state: str, message: str = "") -> None:
+        with self._voices_lock:
+            self._voices_state[model_id] = {"state": state, "message": message}
+
+    def start_extra_voice_download(self, model_id: str) -> tuple[bool, str]:
+        spec = next(
+            (s for s in EXTRA_VOICE_MODELS if s["model_id"] == model_id), None
+        )
+        if spec is None:
+            return False, "unknown_voice_model"
+        if extra_voice_present(model_id):
+            return True, f"「{spec['label']}」は既にダウンロード済みです。"
+        with self._voices_lock:
+            if self._voices_state.get(model_id, {}).get("state") == "running":
+                return False, "そのボイスは既にダウンロード中です。"
+            self._voices_state[model_id] = {"state": "running", "message": ""}
+        threading.Thread(
+            target=self._download_extra_voice,
+            args=(spec,),
+            name=f"webui-voice-dl-{model_id}",
+            daemon=True,
+        ).start()
+        self.append_log(f"追加ボイスのダウンロードを開始しました: {spec['repo']}")
+        return True, "ダウンロードを開始しました。進み具合はこの画面に表示されます。"
+
+    def start_extra_voices_download_all(self) -> tuple[bool, str]:
+        pending: list[dict[str, str]] = []
+        with self._voices_lock:
+            for spec in EXTRA_VOICE_MODELS:
+                model_id = spec["model_id"]
+                if extra_voice_present(model_id):
+                    continue
+                if self._voices_state.get(model_id, {}).get("state") == "running":
+                    continue
+                self._voices_state[model_id] = {"state": "running", "message": ""}
+                pending.append(spec)
+        if not pending:
+            return True, "追加ボイスは全てダウンロード済みです。"
+        threading.Thread(
+            target=self._extra_voices_all_worker,
+            args=(pending,),
+            name="webui-voices-dl-all",
+            daemon=True,
+        ).start()
+        self.append_log(f"追加ボイスの一括ダウンロードを開始しました（{len(pending)} 件）")
+        return True, f"{len(pending)} 件のダウンロードを開始しました。進み具合はこの画面に表示されます。"
+
+    def _extra_voices_all_worker(self, specs: list[dict[str, str]]) -> None:
+        for spec in specs:
+            self._download_extra_voice(spec)
+
+    def _download_extra_voice(self, spec: dict[str, str]) -> None:
+        from services.model_import import ModelImportError, import_hf_model
+
+        model_id = spec["model_id"]
+        try:
+            import_hf_model(spec["repo"])
+        except ModelImportError as exc:
+            self._set_voice_state(model_id, "error", str(exc))
+            self.append_log(f"追加ボイスのダウンロードに失敗しました ({spec['repo']}): {exc}")
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._set_voice_state(model_id, "error", str(exc))
+            self.append_log(f"追加ボイスのダウンロードに失敗しました ({spec['repo']}): {exc}")
+            return
+        self._set_voice_state(model_id, "done", "")
+        self.append_log(f"追加ボイスを追加しました: {model_id} ({spec['repo']})")
+        self.refresh_models()
+
     def import_model_from_hf(self, repo_id: str) -> tuple[bool, str]:
         from services.model_import import ModelImportError, import_hf_model
 
@@ -1479,6 +1586,7 @@ class ToraSpeechWebHost:
             },
             "osc": {"send": self.send_osc},
             "download": self.official_download_status(),
+            "extra_voices": self.extra_voices_status(),
             "hotkey": self.get_hotkey(),
             "text": {
                 "limit": self.text_limit,

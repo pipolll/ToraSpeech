@@ -266,6 +266,30 @@ def ensure_hf_model(
     return target_dir
 
 
+# ----------------------------------------------------------------------
+# The fork author's published extra voices (Hugging Face, REPORT41).
+# Each repo is a standard chibi-tts checkpoint (config.json +
+# model.safetensors) plus the model card's illustration.png, which the
+# import route saves as the model's icon.png (REPORT37 convention).
+# Labels are descriptive only -- no character names.
+# ----------------------------------------------------------------------
+EXTRA_VOICE_MODELS: tuple[dict[str, str], ...] = (
+    {"model_id": "chibi-tts-shitora", "repo": "pipolll/chibi-tts-shitora", "label": "明るく元気な女性ボイス（作者ボイス）"},
+    {"model_id": "chibi-tts-low-husky-f", "repo": "pipolll/chibi-tts-low-husky-f", "label": "低め・少しハスキーな女性ボイス"},
+    {"model_id": "chibi-tts-high-bright-f", "repo": "pipolll/chibi-tts-high-bright-f", "label": "明るく元気な高めの女性ボイス"},
+    {"model_id": "chibi-tts-high-boyish-f", "repo": "pipolll/chibi-tts-high-boyish-f", "label": "高めでボーイッシュな女性ボイス"},
+    {"model_id": "chibi-tts-soft-calm-f", "repo": "pipolll/chibi-tts-soft-calm-f", "label": "柔らかく穏やかな女性ボイス"},
+    {"model_id": "chibi-tts-clear-sweet-f", "repo": "pipolll/chibi-tts-clear-sweet-f", "label": "澄んだ響きと甘さのある高めの女性ボイス"},
+    {"model_id": "chibi-tts-high-bouncy-f", "repo": "pipolll/chibi-tts-high-bouncy-f", "label": "かなり高めで弾むような女性ボイス"},
+)
+
+
+def extra_voice_present(model_id: str, models_dir: Path | None = None) -> bool:
+    """True when an extra voice's checkpoint folder is on disk and valid."""
+    root = models_dir.resolve() if models_dir is not None else get_models_dir().resolve()
+    return is_valid_tts_model_dir(root / "tts" / model_id)
+
+
 # The fork's v2 ASR engine model. It has no MODEL_DOWNLOAD_SPECS entry
 # (that table is upstream's), so it is fetched with download_hf_file
 # directly -- the same split tools/download_models_fork.py uses.

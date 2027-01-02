@@ -299,6 +299,10 @@
   }
   .note.warn { color: var(--rec); font-weight: 700; }
   progress.dl { width: 220px; height: 14px; }
+  .voice-row .vlabel { font-size: 15px; }
+  .voice-row .vstate { font-size: 13px; color: var(--ink-soft); }
+  .voice-row .vstate.done { color: var(--ok); }
+  .voice-row .vstate.error { color: var(--rec); }
   .modal-backdrop {
     position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45);
     display: flex; align-items: center; justify-content: center;
@@ -432,6 +436,12 @@
       <input type="file" id="import-icon-input" accept="image/png,image/jpeg,image/webp">
       <span class="note">「フォルダから追加」のときに一緒に取り込まれ、モデルの顔として表示されます。</span>
     </div>
+    <div class="row">
+      <span class="note">追加ボイス:</span>
+      <span class="note">公開中の追加ボイスを Hugging Face から取り込めます（1件 約18MB）。イラストがあるモデルはアイコンも一緒に取り込まれます。</span>
+      <button type="button" id="voices-all">全部ダウンロード</button>
+    </div>
+    <div id="voices-list"></div>
     <div class="row"><span class="note">「フォルダから追加」では追加したいモデルのフォルダを選んでください（中の config.json と model.safetensors を取り込みます）。モデルのフォルダに icon.png が入っていれば、それも自動でアイコンになります。</span></div>
     <div class="row"><label>出力デバイス</label><span class="note">チェックしたデバイスへ同時再生します（変更は即保存されます）</span></div>
     <div class="device-box" id="output-devices"></div>
@@ -575,6 +585,7 @@ let lastLogText = "";
 let lastTypingSent = null;
 let phrasesRendered = "";
 let lastHotkeyCaptureState = "idle";
+let voicePrevStates = {};
 
 async function api(path, body) {
   const opts = { method: body === undefined ? "GET" : "POST", headers: {} };
@@ -603,6 +614,7 @@ const RESULT_MESSAGES = {
   too_long: "テキストが長すぎます。文字数の上限に合わせて短くしてください。",
   unknown_model: "そのモデルは見つかりませんでした。一覧を更新してから選び直してください。",
   unknown_voice: "その話者は現在のモデルに含まれていません。選び直してください。",
+  unknown_voice_model: "そのボイスは追加ボイスの一覧にありません。",
   bad_index: "その定型文は見つかりませんでした。",
   bad_mode: "モードの値が不正です。",
   bad_gain: "ゲインの値が不正です。",
@@ -841,6 +853,44 @@ function render(st) {
     dlBar.hidden = true;
     dlMsg.textContent = "";
   }
+  // extra published voices (one-click download; REPORT41)
+  const xvoices = st.extra_voices || [];
+  const vKey = xvoices.map((v) => v.id + ":" + v.state + ":" + (v.present ? 1 : 0)).join("|");
+  const vWrap = $("voices-list");
+  if (vWrap.dataset.key !== vKey) {
+    vWrap.dataset.key = vKey;
+    vWrap.innerHTML = "";
+    for (const v of xvoices) {
+      const row = document.createElement("div");
+      row.className = "row voice-row";
+      const label = document.createElement("span");
+      label.className = "vlabel";
+      label.textContent = v.label;
+      row.appendChild(label);
+      const state = document.createElement("span");
+      state.className = "vstate" + (v.present ? " done" : (v.state === "error" ? " error" : ""));
+      state.textContent = v.present ? "ダウンロード済み" : (v.state === "running" ? "ダウンロード中..." : (v.state === "error" ? "失敗: " + (v.message || "") : "未ダウンロード"));
+      row.appendChild(state);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = "ダウンロード";
+      btn.disabled = v.present || v.state === "running";
+      btn.addEventListener("click", () => downloadVoice(v.id));
+      row.appendChild(btn);
+      vWrap.appendChild(row);
+    }
+  }
+  // Asynchronous download failures surface on the shared operation
+  // error line (REPORT40 must-fix 2), not just in the row itself.
+  for (const v of xvoices) {
+    if (voicePrevStates[v.id] === "running" && v.state === "error" && !v.present) {
+      showOpError("追加ボイスのダウンロード：" + (v.message || "ダウンロードに失敗しました。"));
+    }
+    voicePrevStates[v.id] = v.present ? "done" : v.state;
+  }
+  const allBtn = $("voices-all");
+  if (allBtn) allBtn.disabled = xvoices.length > 0 && xvoices.every((v) => v.present || v.state === "running");
+
   if (devicesCache) {
     const configured = new Set(st.output.devices_configured);
     document.querySelectorAll("#output-devices input[type=checkbox]").forEach((cb) => {
@@ -1023,6 +1073,14 @@ $("dl-confirm").addEventListener("click", async () => {
   $("dl-modal").hidden = true;
   const res = await api("/api/output/download_official", {});
   if (!res.ok) $("dl-msg").textContent = res.result || "";
+  poll();
+});
+async function downloadVoice(id) {
+  await apiOp("/api/output/download_voice", { model: id }, "追加ボイスのダウンロード");
+  poll();
+}
+$("voices-all").addEventListener("click", async () => {
+  await apiOp("/api/output/download_voices_all", {}, "追加ボイスの一括ダウンロード");
   poll();
 });
 $("import-folder-btn").addEventListener("click", () => $("import-folder-input").click());
